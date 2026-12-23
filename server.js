@@ -561,6 +561,7 @@ function processRequestUnprotected(request, response) {
             '<style>' + css + '</style></head><body>';
 
         html += '<h1>📡 CSTV+ Relay Status</h1>';
+        html += '<p><a href="/" style="color:#4CAF50">Live matches</a></p>';
         html += '<p style="color:#666;font-size:0.85em">Auto-refreshes every 5s &nbsp;|&nbsp; Server time (IST): ' +
             new Date().toLocaleString('en-IN', { timeZone: 'Asia/Kolkata', hour12: true }) + '</p>';
 
