@@ -50,6 +50,8 @@ var port = envNumber('PORT', 8080);
 // Limits that stop one bad client or a very long session from exhausting memory
 var MAX_UPLOAD_BYTES = envNumber('MAX_UPLOAD_MB', 64) * 1024 * 1024;       // per uploaded field
 var MAX_FRAGMENTS = Math.ceil(envNumber('MAX_FRAGMENTS', 7200));           // kept per channel, ~6 hours at 3s each
+var MAX_MEMORY_BYTES = envNumber('MAX_MEMORY_MB', 1024) * 1024 * 1024;   // match data kept across all channels
+var MIN_FRAGMENTS = 40;                                                    // never trim a channel below this (~2 minutes)
 var CHANNEL_IDLE_MS = envNumber('CHANNEL_IDLE_MINUTES', 60) * 60 * 1000;   // free a channel this long after its last upload
 var MAX_FRAGMENT_INDEX = 1000000;
 var MAX_TRACKED_VIEWERS = 100000;
@@ -65,6 +67,15 @@ var channel_activity = Object.create(null); // { channel: time of last upload in
 
 // Example of how to support token_redirect (for CDN, unified playcast URL for the whole event, etc.)
 var token_redirect_for_example = null;
+
+// How long a CDN may reuse a response. Kept short because a new match on the same channel reuses the same URLs.
+// Viewers of a match are all at about the same point, so this is enough for the CDN to serve nearly all of them.
+var CACHE_FRAGMENT = 'public, max-age=30';
+var CACHE_START = 'public, max-age=10';
+var CACHE_SHORT = 'public, max-age=1';      // sync, and fragments that don't exist yet
+var CACHE_NEVER = 'no-store';
+
+var match_data_bytes = 0; // total size of stored match data, refreshed by trimMemory()
 
 var stats = {	// Various stats that developers might want to track in their production environments
     post_field: 0, get_field: 0, get_start: 0, get_frag_meta: 0,
@@ -118,7 +129,44 @@ function removeIdleChannels() {
     }
 }
 
+function getFragmentBytes(fragmentRec) {
+    var bytes = 0;
+    for (var field in fragmentRec) {
+        if (Buffer.isBuffer(fragmentRec[field])) bytes += fragmentRec[field].length;
+    }
+    return bytes;
+}
+
+// Keeps all channels together within MAX_MEMORY_BYTES by dropping the oldest fragments of whichever channel uses the most.
+// Live viewers only need the newest fragments, so they are not affected.
+function trimMemory() {
+    var channels = [];
+    match_data_bytes = 0;
+    for (var channel in match_broadcasts) {
+        var usage = { match: match_broadcasts[channel], fragments: [], next: 0, bytes: 0 };
+        usage.match.forEach(function (fragmentRec, index) {
+            var bytes = getFragmentBytes(fragmentRec);
+            usage.bytes += bytes;
+            if (index > 0) usage.fragments.push({ index: index, bytes: bytes }); // fragment 0 holds the start data
+        });
+        match_data_bytes += usage.bytes;
+        channels.push(usage);
+    }
+    while (match_data_bytes > MAX_MEMORY_BYTES) {
+        var largest = null;
+        channels.forEach(function (usage) {
+            if (usage.fragments.length - usage.next > MIN_FRAGMENTS && (!largest || usage.bytes > largest.bytes)) largest = usage;
+        });
+        if (!largest) break; // only the newest fragments are left
+        var oldest = largest.fragments[largest.next++];
+        delete largest.match[oldest.index];
+        largest.bytes -= oldest.bytes;
+        match_data_bytes -= oldest.bytes;
+    }
+}
+
 setInterval(function () {
+    trimMemory();
     refreshLiveViewers(); // keep the peak accurate even when nobody has /stats open
     removeIdleChannels();
 }, 5000).unref();
@@ -138,7 +186,7 @@ function getLastReceivedTime(broadcasted_match) {
 
 function respondSimpleError(uri, response, code, explanation) {
     // if( uri ) console.log( uri + " => " + code + " " + explanation );
-    response.writeHead(code, { 'X-Reason': explanation.replace(/[^\x20-\x7e]/g, '?') });
+    response.writeHead(code, { 'X-Reason': explanation.replace(/[^\x20-\x7e]/g, '?'), 'Cache-Control': code == 404 ? CACHE_SHORT : CACHE_NEVER });
     response.end();
 }
 
@@ -211,7 +259,7 @@ function respondMatchBroadcastSync(param, response, broadcasted_match, token_red
 
         if (frag) {
             // found the fragment that we want to send out
-            response.writeHead(200, { "Content-Type": "application/json" });
+            response.writeHead(200, { "Content-Type": "application/json", "Cache-Control": CACHE_SHORT });
             if (match_field_0.protocol == null)
                 match_field_0.protocol = 5; // Source2 protocol: 5
 
@@ -237,10 +285,10 @@ function respondMatchBroadcastSync(param, response, broadcasted_match, token_red
         }
 
         // not found
-        response.writeHead(405, "Fragment not found, please check back soon");
+        response.writeHead(405, "Fragment not found, please check back soon", { "Cache-Control": CACHE_SHORT });
     }
     else {
-        response.writeHead(404, "Broadcast has not started yet");
+        response.writeHead(404, "Broadcast has not started yet", { "Cache-Control": CACHE_SHORT });
     }
 
     response.end();
@@ -372,7 +420,7 @@ function serveBlob(request, response, fragmentRec, field) {
         // we have data to serve
         if (Buffer.isBuffer(blob)) {
             // https://www.w3.org/Protocols/rfc2616/rfc2616-sec14.html#sec14.11
-            var headers = { 'Content-Type': 'application/octet-stream' };
+            var headers = { 'Content-Type': 'application/octet-stream', 'Cache-Control': field == 'start' ? CACHE_START : CACHE_FRAGMENT };
 
             if (ungzipped_length) {
                 headers['Content-Encoding'] = 'gzip';
@@ -408,7 +456,7 @@ function getFragmentMetadata(response, broadcasted_match, fragment) {
         if (typeof (f) == 'number') res[field] = f;
         else if (Buffer.isBuffer(f)) res[field] = f.length;
     }
-    response.writeHead(200, { "Content-Type": "application/json" });
+    response.writeHead(200, { "Content-Type": "application/json", "Cache-Control": CACHE_SHORT });
     response.end(JSON.stringify(res));
 }
 
@@ -432,7 +480,7 @@ function processRequestUnprotected(request, response) {
 
     // [FEATURE] STATS DASHBOARD
     if (prime == 'stats') {
-        response.writeHead(200, { 'Content-Type': 'text/html' });
+        response.writeHead(200, { 'Content-Type': 'text/html', 'Cache-Control': CACHE_NEVER });
 
         // Compute uptime
         var nowMs = Date.now();
@@ -473,6 +521,7 @@ function processRequestUnprotected(request, response) {
         html += '<table><tr><th>Metric</th><th>Value</th></tr>';
         html += '<tr><td>Uptime</td><td>' + uptimeStr + '</td></tr>';
         html += '<tr><td>Memory Used</td><td>' + Math.round(process.memoryUsage().rss / 1048576) + ' MB</td></tr>';
+        html += '<tr><td>Match Data</td><td>' + Math.round(match_data_bytes / 1048576) + ' of ' + Math.round(MAX_MEMORY_BYTES / 1048576) + ' MB</td></tr>';
         html += '<tr><td>Total Requests</td><td>' + stats.requests + '</td></tr>';
         html += '<tr><td>Total Syncs</td><td>' + stats.sync + '</td></tr>';
         html += '<tr><td>New Matches Started</td><td>' + stats.new_match_broadcasts + '</td></tr>';
@@ -480,28 +529,32 @@ function processRequestUnprotected(request, response) {
         html += '</table>';
 
         // Active channels with live viewer count per channel
-        html += '<h2>Active Channels</h2>';
-        html += '<table><tr><th>Channel</th><th>Status</th><th>Live Viewers</th><th>Fragments</th><th>Latest Tick</th></tr>';
-        var activeCount = 0;
-        for (var k in match_broadcasts) {
-            if (match_broadcasts[k]) {
-                activeCount++;
-                var mlen = match_broadcasts[k].length;
-                var lastTick = 'N/A';
-                if (mlen > 0 && match_broadcasts[k][mlen - 1]) lastTick = match_broadcasts[k][mlen - 1].tick || 'Waiting';
-                // Count viewers watching this specific channel
-                var chanViewers = 0;
-                for (var vip in stats.liveViewers) {
-                    var v = stats.liveViewers[vip];
-                    if (v.channel === k) chanViewers++;
-                }
-                var vcol = '<td style="color:' + (chanViewers > 0 ? '#4CAF50' : '#666') + ';font-weight:bold">' + chanViewers + '</td>';
-                var isLive = nowMs - getLastReceivedTime(match_broadcasts[k]) < BROADCAST_TIMEOUT_MS;
-                var status = '<td style="color:' + (isLive ? '#4CAF50' : '#666') + ';font-weight:bold">' + (isLive ? 'LIVE' : 'OFFLINE') + '</td>';
-                html += '<tr><td>' + escapeHtml(k) + '</td>' + status + vcol + '<td>' + mlen + '</td><td>' + escapeHtml(lastTick) + '</td></tr>';
-            }
+        html += '<h2>Channels</h2>';
+        html += '<table><tr><th>Channel</th><th>Status</th><th>Map</th><th>Live Viewers</th><th>Fragments</th><th>Latest Tick</th><th>Watch (CS2 console)</th></tr>';
+        var channels = (getAllowedChannels() || []).map(String);
+        for (var active in match_broadcasts) {
+            if (channels.indexOf(active) === -1) channels.push(active);
         }
-        if (activeCount == 0) html += '<tr><td colspan="5" style="color:#666">No active streams</td></tr>';
+        var viewersByChannel = Object.create(null);
+        for (var vip in stats.liveViewers) {
+            var watching = stats.liveViewers[vip].channel;
+            viewersByChannel[watching] = (viewersByChannel[watching] || 0) + 1;
+        }
+        var baseUrl = (request.headers['x-forwarded-proto'] == 'https' ? 'https' : 'http') + '://' + (request.headers.host || 'localhost:' + port);
+        channels.forEach(function (k) {
+            var match = match_broadcasts[k] || [];
+            var isLive = nowMs - getLastReceivedTime(match) < BROADCAST_TIMEOUT_MS;
+            var newest = match[match.length - 1];
+            var chanViewers = viewersByChannel[k] || 0;
+            html += '<tr><td>' + escapeHtml(k) + '</td>' +
+                '<td style="color:' + (isLive ? '#4CAF50' : '#666') + ';font-weight:bold">' + (isLive ? 'LIVE' : 'OFFLINE') + '</td>' +
+                '<td>' + escapeHtml(match[0] && match[0].map || '-') + '</td>' +
+                '<td style="color:' + (chanViewers > 0 ? '#4CAF50' : '#666') + ';font-weight:bold">' + chanViewers + '</td>' +
+                '<td>' + match.length + '</td>' +
+                '<td>' + escapeHtml(newest && newest.tick || '-') + '</td>' +
+                '<td><code>playcast "' + escapeHtml(baseUrl + '/' + encodeURI(k)) + '"</code></td></tr>';
+        });
+        if (channels.length == 0) html += '<tr><td colspan="7" style="color:#666">No channels</td></tr>';
         html += '</table>';
 
         html += '</body></html>';

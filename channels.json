@@ -1,3 +1,15 @@
 {
-  "allowed": ["streamA", "streamB", "tournament1"]
+  "allowed": [
+    "streamA",
+    "streamB",
+    "streamC",
+    "streamD",
+    "streamE",
+    "streamF",
+    "streamG",
+    "streamH",
+    "streamI",
+    "streamJ",
+    "tournament1"
+  ]
 }
