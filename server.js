@@ -18,6 +18,7 @@
 
 "use strict";
 
+var crypto = require('crypto');
 var http = require('http');
 var zlib = require('zlib');
 var querystring = require('querystring');
@@ -55,6 +56,17 @@ var MIN_FRAGMENTS = 40;                                                    // ne
 var CHANNEL_IDLE_MS = envNumber('CHANNEL_IDLE_MINUTES', 60) * 60 * 1000;   // free a channel this long after its last upload
 var MAX_FRAGMENT_INDEX = 1000000;
 var MAX_TRACKED_VIEWERS = 100000;
+
+// Optional secret that game servers must send with every upload (tv_broadcast_origin_auth in CS2). Empty = no check.
+var UPLOAD_PASSWORD = process.env.UPLOAD_PASSWORD || '';
+var lastRejectedUploadLog = 0;
+
+function isUploadAuthorized(request) {
+    if (!UPLOAD_PASSWORD) return true;
+    // compare hashes, so the response time reveals nothing about the password
+    var sha256 = function (value) { return crypto.createHash('sha256').update(value).digest(); };
+    return crypto.timingSafeEqual(sha256(String(request.headers['x-origin-auth'] || '')), sha256(UPLOAD_PASSWORD));
+}
 
 // Names the relay uses for its own bookkeeping, which uploads must not overwrite
 var RESERVED_NAMES = ['__proto__', 'constructor', 'timestamp', 'cdndelay', 'signup_fragment'];
@@ -565,12 +577,14 @@ function processRequestUnprotected(request, response) {
     var isPost;
     if (request.method == 'POST') {
         isPost = true;
-        // TODO: if you use this reference script in production (which you should not), make sure you check "originAuth" header - it must match your game server private setting!
-        // if ( !verify request.headers['x-origin-auth'] equals "SuPeRsEcUrEsErVeR" ) {
-        // 	console.log("Unauthorized POST to " + request.url + ", origin auth " + originAuth);
-        // 	respondSimpleError(uri, response, 403, "Not Authorized");
-        // 	return;
-        // }
+        if (!isUploadAuthorized(request)) {
+            if (Date.now() - lastRejectedUploadLog > 10000) { // don't let rejected uploads flood the log
+                lastRejectedUploadLog = Date.now();
+                console.log("Rejected upload to channel " + JSON.stringify(prime) + ": wrong or missing password (tv_broadcast_origin_auth)");
+            }
+            respondSimpleError(uri, response, 403, "Wrong or missing upload password");
+            return;
+        }
     }
     else if (request.method == 'GET') {
         isPost = false;
@@ -735,5 +749,5 @@ newServer.on('error', function (err) {
     if (!newServer.listening) process.exit(1);
 });
 newServer.listen(port, function () {
-    console.log((new Date()).toUTCString() + " Started in " + __dirname + " on port " + port);
+    console.log((new Date()).toUTCString() + " Started in " + __dirname + " on port " + port + ", upload password " + (UPLOAD_PASSWORD ? "on" : "off"));
 });

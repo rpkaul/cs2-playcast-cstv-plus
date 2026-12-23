@@ -22,21 +22,22 @@ Use a VPS with **Ubuntu 24.04** and at least 2 GB RAM (4 GB for 10 matches). Con
 curl -fsSL https://raw.githubusercontent.com/rpkaul/cs2-playcast-cstv-plus/main/install.sh | sudo bash
 ```
 
-This installs everything and keeps the relay running after crashes and reboots. If your provider has a firewall, open TCP port 8080 there.
+This installs everything, keeps the relay running after crashes and reboots, and prints your **upload password**. If your provider has a firewall, open TCP port 8080 there.
 
-To update later, run the same command between matches. Your channels and settings are kept.
+To update later, run the same command between matches. Your channels, password and settings are kept.
 
 ### 2. Configure your CS2 server
 
-Add this to `server.cfg`:
+Add this to `server.cfg`, with the password the installer printed:
 
 ```cfg
 tv_enable 1
+tv_broadcast_origin_auth "YOUR_UPLOAD_PASSWORD"
 tv_broadcast_url "http://YOUR_VPS_IP:8080/streamA"
 tv_broadcast 1
 ```
 
-Viewers enter this in the CS2 console:
+Viewers don't need the password. They enter this in the CS2 console:
 
 ```
 playcast "http://YOUR_VPS_IP:8080/streamA"
@@ -46,7 +47,7 @@ Check that the channel shows **LIVE** at `http://YOUR_VPS_IP:8080/stats`. Viewer
 
 ## Running 10 Servers
 
-One relay handles all of them. Give each game server its own channel:
+One relay handles all of them. Use the same upload password on every game server, and give each one its own channel:
 
 | Game server | `tv_broadcast_url` | Viewers enter |
 | --- | --- | --- |
@@ -115,6 +116,7 @@ All settings are optional. To change one, open `/etc/systemd/system/cstv.service
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `PORT` | `8080` | Port to listen on |
+| `UPLOAD_PASSWORD` | none | Password game servers must send. The installer keeps it in `/etc/cstv.env` |
 | `MAX_MEMORY_MB` | `1024` | Match data kept across all channels. Lower it if you are short on RAM |
 | `MAX_FRAGMENTS` | `7200` | Newest fragments kept per channel (about 6 hours) |
 | `CHANNEL_IDLE_MINUTES` | `60` | Free a channel's memory this long after its last upload |
@@ -122,27 +124,22 @@ All settings are optional. To change one, open `/etc/systemd/system/cstv.service
 
 ## Security
 
-**The relay has no upload password.** Anyone who can reach it and knows an allowed channel name can overwrite that stream. The `/stats` page is public too.
+The upload password stops strangers from overwriting your streams. Anyone who has it can broadcast to your channels, so keep it out of public configs and screenshots.
 
-If you use Cloudflare, follow step 3 above. Otherwise, put it behind a reverse proxy that only accepts uploads from your game servers, and block direct access to port 8080 in your firewall. Example for nginx:
+| Task | Run on the VPS |
+| --- | --- |
+| Show the password | `sudo cat /etc/cstv.env` |
+| Change it | Edit `/etc/cstv.env`, run `sudo systemctl restart cstv`, then update every game server |
 
-```nginx
-server {
-    listen 80;
-    client_max_body_size 64m;
+Installs made before passwords existed keep working without one. To add one, run this between matches, then add the printed line to every game server:
 
-    location / {
-        limit_except GET {
-            allow YOUR_GAME_SERVER_IP;
-            deny all;
-        }
-        proxy_pass http://127.0.0.1:8080;
-        proxy_set_header X-Forwarded-For $remote_addr;
-    }
-}
+```bash
+curl -fsSL https://raw.githubusercontent.com/rpkaul/cs2-playcast-cstv-plus/main/install.sh | sudo SET_PASSWORD=1 bash
 ```
 
-With this setup, leave `:8080` out of the broadcast and playcast URLs.
+Over plain `http` the password is sent unencrypted. For extra protection, also allow uploads only from your game servers' IP addresses. The `/stats` page is public.
+
+If you start the relay yourself with `node server.js`, there is no password unless you set `UPLOAD_PASSWORD`.
 
 ## Troubleshooting
 
@@ -151,6 +148,7 @@ With this setup, leave `:8080` out of the broadcast and playcast URLs.
 | Channel isn't on `/stats` | Is `tv_broadcast_url` correct, and can the game server reach the relay's port? |
 | Relay isn't running | See the logs with `journalctl -u cstv -n 50` |
 | Log says `Rejected unauthorized channel` | Add the channel name to `channels.json` |
+| Log says `wrong or missing password` | `tv_broadcast_origin_auth` must match the password in `/etc/cstv.env` |
 | Channel shows **OFFLINE** | No data for 30 seconds. Restart the broadcast with `tv_broadcast 0; tv_broadcast 1` |
 | `playcast` doesn't connect | Wait for a few fragments to arrive, then check the channel name and firewall |
 | `address already in use` | Another program is using the port. Stop it or set `PORT` |

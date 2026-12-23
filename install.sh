@@ -1,11 +1,14 @@
 #!/usr/bin/env bash
 # Installs or updates the CSTV+ relay on Ubuntu 24.04 / Debian 12 or newer.
-# Safe to run again: it updates the code and keeps your channels.json and service settings.
+# Safe to run again: it updates the code and keeps your channels.json, password and service settings.
+# New installs get an upload password. To add one to an older install, run it with SET_PASSWORD=1.
 set -euo pipefail
 
 REPO_URL="${REPO_URL:-https://github.com/rpkaul/cs2-playcast-cstv-plus.git}"
 DIR=/opt/cs2-playcast-cstv-plus
 UNIT=/etc/systemd/system/cstv.service
+PASSWORD_FILE=/etc/cstv.env            # readable by root only; systemd passes it to the relay
+PASSWORD_CONF=$UNIT.d/password.conf
 
 fail() { echo "ERROR: $*" >&2; exit 1; }
 
@@ -39,7 +42,9 @@ main() {
 
     id cstv >/dev/null 2>&1 || useradd --system --shell /usr/sbin/nologin cstv
 
+    local new_install=""
     if [ ! -f "$UNIT" ]; then
+        new_install=1
         cat > "$UNIT" <<UNIT_FILE
 [Unit]
 Description=CSTV+ Relay
@@ -57,6 +62,17 @@ RestartSec=1
 WantedBy=multi-user.target
 UNIT_FILE
     fi
+    if [ -n "$new_install" ] || [ -n "${SET_PASSWORD:-}" ]; then
+        if [ ! -s "$PASSWORD_FILE" ]; then
+            echo "==> Creating an upload password"
+            (umask 077; echo "UPLOAD_PASSWORD=$(node -p 'require("crypto").randomBytes(16).toString("hex")')" > "$PASSWORD_FILE")
+        fi
+        mkdir -p "$UNIT.d"
+        printf '[Service]\nEnvironmentFile=%s\n' "$PASSWORD_FILE" > "$PASSWORD_CONF"
+    fi
+    local password=""
+    if [ -f "$PASSWORD_CONF" ]; then password="$(sed -n 's/^UPLOAD_PASSWORD=//p' "$PASSWORD_FILE")"; fi
+
     local port
     port="$(sed -n 's/^Environment=PORT=//p' "$UNIT" | tail -n 1)"
     port="${port:-8080}"
@@ -85,6 +101,15 @@ UNIT_FILE
         ""|10.*|192.168.*|172.1[6-9].*|172.2[0-9].*|172.3[01].*|100.*|*:*) ip="YOUR_VPS_IP" ;;
     esac
 
+    local auth_line="" note
+    if [ -n "$password" ]; then
+        auth_line="
+    tv_broadcast_origin_auth \"$password\""
+        note="Keep the password private. Viewers don't need it."
+    else
+        note="Uploads have no password. To add one, run this installer again with: sudo SET_PASSWORD=1 bash"
+    fi
+
     cat <<DONE
 
 CSTV+ relay is running.
@@ -92,13 +117,14 @@ CSTV+ relay is running.
   Dashboard:  http://$ip:$port/stats
 
   Add to your CS2 server.cfg:
-    tv_enable 1
+    tv_enable 1$auth_line
     tv_broadcast_url "http://$ip:$port/streamA"
     tv_broadcast 1
 
   Watch from the CS2 console:
     playcast "http://$ip:$port/streamA"
 
+$note
 If the dashboard doesn't open, allow TCP port $port in your provider's firewall.
 DONE
 }
