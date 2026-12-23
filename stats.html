@@ -1,0 +1,271 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CSTV+ server stats</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' fill='%2328567a'/%3E%3Cpath d='M3 9h2v4H3zm4-3h2v7H7zm4-3h2v10h-2z' fill='%23fff'/%3E%3C/svg%3E">
+<style>
+:root {
+    --night: #17222b;
+    --raised: #22313c;
+    --text: #e6ecef;
+    --slate: #9fb0bb;
+    --missing: #ff7a66;
+    --gutter: clamp(1.25rem, 5vw, 5rem);
+    color-scheme: dark;
+}
+* { box-sizing: border-box; margin: 0; }
+body {
+    background: var(--night);
+    color: var(--text);
+    font: 400 1.125rem/1.5 Bahnschrift, "DIN Alternate", "Roboto Condensed", "Segoe UI", sans-serif;
+    font-variant-numeric: tabular-nums;
+    padding-bottom: 4rem;
+}
+header, section { padding: 0 var(--gutter); }
+header {
+    padding-top: 2.5rem;
+    padding-bottom: 2.25rem;
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: .75rem 2rem;
+}
+h1 { font-size: clamp(1.75rem, 4vw, 2.5rem); font-weight: 600; line-height: 1.15; }
+h2 { font-size: 1.5rem; font-weight: 600; margin-bottom: 1rem; }
+section + section { margin-top: 3rem; }
+.quiet { color: var(--slate); }
+.bad { color: var(--missing); }
+a { color: var(--text); text-underline-offset: .25em; padding: .4rem 0; }
+a:hover { text-decoration-thickness: 2px; }
+:focus-visible { outline: 3px solid #fff; outline-offset: 3px; }
+
+#live { display: grid; gap: 4px; }
+.channel {
+    background: var(--raised);
+    display: grid;
+    grid-template-columns: 11rem minmax(8rem, 1fr) minmax(12rem, 2.4fr) 7rem auto;
+    align-items: center;
+    column-gap: 1.75rem;
+    padding-right: 1.25rem;
+}
+.map {
+    align-self: stretch;
+    display: flex;
+    align-items: center;
+    padding: 1.1rem 1rem;
+    background: var(--band);
+    color: #fff;
+    font-size: 1.75rem;
+    font-weight: 700;
+    font-stretch: 75%;
+    line-height: 1;
+    overflow-wrap: anywhere;
+}
+.channel h3 { font-size: 1.25rem; font-weight: 600; line-height: 1.3; overflow-wrap: anywhere; }
+.channel p { font-size: 1rem; line-height: 1.4; }
+.strip { display: grid; grid-template-columns: repeat(40, 1fr); gap: 2px; height: 1.5rem; margin-bottom: .3rem; }
+.strip i { background: #7fb3d5; }
+.strip i.none { background: #34454f; }
+.strip i.miss { background: var(--missing); height: 40%; align-self: end; }
+.viewers { font-size: 1.25rem; }
+button {
+    font: inherit;
+    font-size: 1rem;
+    font-weight: 600;
+    min-width: 9rem;
+    padding: .6rem 1rem;
+    border: 0;
+    border-radius: 3px;
+    background: #fff;
+    color: var(--night);
+    cursor: pointer;
+}
+button:hover { text-decoration: underline; text-underline-offset: .2em; }
+#none { font-size: 1.25rem; }
+
+#offline { list-style: none; padding: 0; display: flex; flex-wrap: wrap; gap: .5rem 2rem; }
+
+.server { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 2rem 4rem; max-width: 70rem; }
+.store { display: grid; gap: .5rem; align-content: start; }
+.store strong { font-size: 1.25rem; font-weight: 600; }
+.bar { height: 1.5rem; background: var(--raised); }
+.bar div { height: 100%; min-width: 2px; background: #7fb3d5; }
+dl { display: grid; grid-template-columns: 1fr auto; row-gap: .45rem; }
+dt { color: var(--slate); }
+dd { text-align: right; }
+[hidden] { display: none !important; }
+
+@media (max-width: 1000px) {
+    .channel { grid-template-columns: minmax(0, 1fr) auto; gap: .9rem 1rem; padding: 0 1rem 1.1rem; }
+    .map { grid-column: 1 / -1; margin: 0 -1rem; padding: .8rem 1rem; }
+    .uploads { grid-column: 1 / -1; grid-row: 3; }
+    .channel button { grid-column: 1 / -1; }
+}
+@media (max-width: 760px) { .server { grid-template-columns: minmax(0, 1fr); } }
+</style>
+</head>
+<body>
+<header>
+    <div>
+        <h1 id="summary">Server stats</h1>
+        <p id="peak" class="quiet" role="status">Loading</p>
+    </div>
+    <a href="/">Live matches</a>
+</header>
+
+<main id="main" hidden>
+    <section>
+        <h2>Broadcasting now</h2>
+        <div id="live"></div>
+        <p id="none" class="quiet">No game server is sending a match. Check tv_broadcast_url and tv_broadcast 1 on your CS2 server.</p>
+    </section>
+    <section id="offline-section">
+        <h2>Not broadcasting</h2>
+        <ul id="offline"></ul>
+    </section>
+    <section>
+        <h2>Server</h2>
+        <div class="server">
+            <div class="store">
+                <strong id="store-text"></strong>
+                <div class="bar"><div id="store-bar"></div></div>
+                <p class="quiet">When this is full, the oldest match data is dropped. Live viewers aren't affected.</p>
+            </div>
+            <dl id="facts"></dl>
+        </div>
+    </section>
+</main>
+<noscript><p style="padding:1rem">Turn on JavaScript to see the server stats.</p></noscript>
+
+<template id="channel">
+    <article class="channel">
+        <div class="map"></div>
+        <div><h3></h3><p class="last"></p></div>
+        <div class="uploads"><div class="strip" role="img"></div><p class="result"></p></div>
+        <p class="viewers"></p>
+        <button type="button">Copy playcast</button>
+    </article>
+</template>
+
+<script src="/shared.js"></script>
+<script>
+"use strict";
+const REFRESH_MS = 3000;
+const LATE_MS = 10000; // fragments arrive about every 3 seconds
+const $ = id => document.getElementById(id);
+const rows = new Map(); // channel -> elements
+
+const number = n => n.toLocaleString();
+const plural = (n, one, many) => `${number(n)} ${n === 1 ? one : many}`;
+function duration(ms) {
+    const s = Math.max(0, Math.round(ms / 1000));
+    if (s < 60) return `${s} s`;
+    if (s < 3600) return `${Math.floor(s / 60)} min`;
+    if (s < 86400) return `${Math.floor(s / 3600)} h ${Math.floor(s % 3600 / 60)} min`;
+    return `${Math.floor(s / 86400)} d ${Math.floor(s % 86400 / 3600)} h`;
+}
+
+function createRow(channel) {
+    const el = $('channel').content.firstElementChild.cloneNode(true);
+    const strip = el.querySelector('.strip');
+    for (let i = 0; i < 40; i++) strip.append(document.createElement('i'));
+    el.querySelector('h3').textContent = channel;
+    const button = el.querySelector('button');
+    button.setAttribute('aria-label', 'Copy playcast command for ' + channel);
+    setUpCopyButton(button, () => playcastCommand(channel));
+    return { el, strip, map: el.querySelector('.map'), last: el.querySelector('.last'),
+        result: el.querySelector('.result'), viewers: el.querySelector('.viewers') };
+}
+
+function updateRow(row, c) {
+    const [name, band] = describeMap(c.map);
+    setText(row.map, name);
+    row.map.style.setProperty('--band', band);
+    const late = c.lastUploadAgo > LATE_MS;
+    setText(row.last, late ? `No data for ${duration(c.lastUploadAgo)}` : `Last data ${duration(c.lastUploadAgo)} ago`);
+    row.last.className = late ? 'last bad' : 'last quiet';
+    // newest fragment on the right; a new match fills the strip from there
+    const padding = 40 - c.recent.length;
+    [...row.strip.children].forEach((mark, i) => {
+        mark.className = i < padding ? 'none' : c.recent[i - padding] ? '' : 'miss';
+    });
+    const missing = c.recent.filter(ok => !ok).length;
+    const result = !c.recent.length ? 'Waiting for the first fragments'
+        : missing ? `${missing} of the last ${c.recent.length} fragments missing`
+        : c.recent.length === 1 ? 'First fragment received' : `Last ${c.recent.length} fragments received`;
+    setText(row.result, result);
+    row.result.className = missing ? 'result bad' : 'result quiet';
+    row.strip.setAttribute('aria-label', result);
+    setText(row.viewers, plural(c.viewers, 'viewer', 'viewers'));
+}
+
+function show(s) {
+    const live = s.channels.filter(c => c.live), offline = s.channels.filter(c => !c.live);
+    const names = new Set(live.map(c => c.channel));
+    for (const [channel, row] of rows) {
+        if (!names.has(channel)) { row.el.remove(); rows.delete(channel); }
+    }
+    live.forEach((c, i) => {
+        if (!rows.has(c.channel)) rows.set(c.channel, createRow(c.channel));
+        const row = rows.get(c.channel);
+        updateRow(row, c);
+        if ($('live').children[i] !== row.el) $('live').insertBefore(row.el, $('live').children[i] || null);
+    });
+    $('none').hidden = live.length > 0;
+    $('offline-section').hidden = offline.length === 0;
+    $('offline').replaceChildren(...offline.map(c => {
+        const li = document.createElement('li');
+        li.textContent = c.channel;
+        if (c.lastUploadAgo !== null) {
+            const ago = document.createElement('span');
+            ago.className = 'quiet';
+            ago.textContent = ` ended ${duration(c.lastUploadAgo)} ago`;
+            li.append(ago);
+        }
+        return li;
+    }));
+
+    setText($('summary'), live.length ? `${plural(s.viewers, 'viewer', 'viewers')} on ${plural(live.length, 'live match', 'live matches')}` : 'No live matches');
+    setText($('peak'), s.peakViewers ? `Most at once: ${number(s.peakViewers)}, on ${new Date(s.peakTime).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })}` : 'No viewers since the server started');
+    $('peak').className = 'quiet';
+
+    const MB = 1048576;
+    setText($('store-text'), `${number(Math.round(s.matchDataBytes / MB))} of ${number(Math.round(s.matchDataLimit / MB))} MB of match data`);
+    $('store-bar').style.width = Math.min(100, 100 * s.matchDataBytes / s.matchDataLimit) + '%';
+    const facts = [
+        ['Running for', duration(s.uptime)],
+        ['Total memory used', `${number(Math.round(s.memoryBytes / MB))} MB`],
+        ['Matches started', number(s.matchesStarted)],
+        ['Requests', number(s.requests)],
+        ['Viewer syncs', number(s.syncs)],
+        ['Failed requests', number(s.errors)]
+    ];
+    if (!$('facts').children.length) {
+        for (const [label] of facts) {
+            const dt = document.createElement('dt');
+            dt.textContent = label;
+            $('facts').append(dt, document.createElement('dd'));
+        }
+    }
+    $('facts').querySelectorAll('dd').forEach((dd, i) => setText(dd, facts[i][1]));
+    $('main').hidden = false;
+}
+
+async function refresh() {
+    try {
+        const res = await fetch('/stats.json', { signal: AbortSignal.timeout(8000) });
+        if (!res.ok) throw new Error(res.status);
+        show(await res.json());
+    } catch {
+        setText($('peak'), "Can't reach the server. The numbers below may be old.");
+        $('peak').className = 'bad';
+    }
+    setTimeout(refresh, REFRESH_MS);
+}
+refresh();
+</script>
+</body>
+</html>

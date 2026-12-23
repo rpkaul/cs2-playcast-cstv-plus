@@ -9,7 +9,7 @@ CS2 server  --- uploads match data --->  CSTV+ relay  --- streams to --->  Viewe
 
 - **10+ matches at once:** each match gets its own channel and `playcast` command on the same port
 - **Public match page:** viewers see every live match and copy its `playcast` command at `/`
-- **Live dashboard:** channel status, viewers, memory use and server health at `/stats`
+- **Live dashboard:** broadcast health for each match, viewers, memory use and server numbers at `/stats`
 - **Channel whitelist:** edit `channels.json` at any time, no restart needed
 - **Built to stay up:** limits on memory and upload size, and unexpected errors don't stop other matches
 
@@ -44,9 +44,9 @@ Viewers don't need the password. They enter this in the CS2 console:
 playcast "http://YOUR_VPS_IP:8080/streamA"
 ```
 
-Or send them to `http://YOUR_VPS_IP:8080`, which lists all live matches with a copy button. To change how it looks, edit `index.html`.
+Or send them to `http://YOUR_VPS_IP:8080`, which lists all live matches with a copy button. To change how the pages look, edit `index.html` and `stats.html`.
 
-Check that the channel shows **LIVE** at `http://YOUR_VPS_IP:8080/stats`. Viewers can join after a few fragments have arrived, and see the match roughly 20 seconds behind.
+Check that the channel is listed under **Broadcasting now** at `http://YOUR_VPS_IP:8080/stats`. The strip beside each match shows its last 40 fragments (about 2 minutes), with missing ones in red. Viewers can join after a few fragments have arrived, and see the match roughly 20 seconds behind.
 
 ## Running 10 Servers
 
@@ -152,9 +152,10 @@ If you start the relay yourself with `node server.js`, there is no password unle
 | Relay isn't running | See the logs with `journalctl -u cstv -n 50` |
 | Log says `Rejected unauthorized channel` | Add the channel name to `channels.json` |
 | Log says `wrong or missing password` | `tv_broadcast_origin_auth` must match the password in `/etc/cstv.env` |
-| Channel shows **OFFLINE** | No data for 30 seconds. Restart the broadcast with `tv_broadcast 0; tv_broadcast 1` |
+| Channel is under **Not broadcasting** | No data for 30 seconds. Restart the broadcast with `tv_broadcast 0; tv_broadcast 1` |
 | `playcast` doesn't connect | Wait for a few fragments to arrive, then check the channel name and firewall |
 | `address already in use` | Another program is using the port. Stop it or set `PORT` |
+| Red gaps on `/stats` | Fragments didn't reach the relay. Check the connection between the game server and the relay |
 | Viewer count looks low | Viewers are counted by IP address, so people sharing a connection count as one. Viewers served from Cloudflare's cache aren't counted |
 | Memory use is high | Lower `MAX_MEMORY_MB` |
 

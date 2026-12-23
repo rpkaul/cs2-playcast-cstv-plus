@@ -25,7 +25,12 @@ var querystring = require('querystring');
 var fs = require('fs');
 var path = require('path');
 
-var PUBLIC_PAGE_FILE = path.join(__dirname, 'index.html');
+var PAGE_FILES = Object.assign(Object.create(null), {
+    '': path.join(__dirname, 'index.html'),
+    'index.html': path.join(__dirname, 'index.html'),
+    'stats': path.join(__dirname, 'stats.html'),
+    'shared.js': path.join(__dirname, 'shared.js')
+});
 var CHANNELS_FILE = path.join(__dirname, 'channels.json');
 var lastGoodChannels = null;
 function getAllowedChannels() {
@@ -98,12 +103,13 @@ var stats = {	// Various stats that developers might want to track in their prod
     // [FEATURE] LIVE VIEWERS: track unique IPs that synced or fetched fragments recently
     liveViewers: Object.create(null),   // { ip: { channel, time } }
     peakViewers: 0,    // all-time max concurrent viewers
-    peakTime: null     // IST timestamp of peak
+    peakTime: null     // time of peak in ms
 };
 
 
 var VIEWER_TIMEOUT_MS = 45000;     // a viewer is "live" if seen within this window
 var SYNC_FRAGMENTS_BEHIND = 6;     // new viewers start this many fragments behind the newest one
+var RECENT_FRAGMENTS = 40;        // shown per channel on /stats, about 2 minutes
 var BROADCAST_TIMEOUT_MS = 30000;  // a channel is "LIVE" if it received data within this window
 
 var viewerEntries = 0; // number of keys in stats.liveViewers
@@ -126,7 +132,7 @@ function refreshLiveViewers() {
     viewerEntries = liveCount;
     if (liveCount > stats.peakViewers) {
         stats.peakViewers = liveCount;
-        stats.peakTime = new Date().toLocaleString('en-IN', { timeZone: 'Asia/Kolkata', hour12: true });
+        stats.peakTime = Date.now();
     }
     return liveCount;
 }
@@ -185,10 +191,6 @@ setInterval(function () {
     removeIdleChannels();
 }, 5000).unref();
 
-function escapeHtml(value) {
-    return String(value).replace(/[&<>"']/g, function (c) { return '&#' + c.charCodeAt(0) + ';'; });
-}
-
 function getLastReceivedTime(broadcasted_match) {
     // the newest fragment may still be uploading and have no timestamp yet
     for (var f = broadcasted_match.length - 1; f >= 0; f--) {
@@ -229,6 +231,52 @@ function getLiveMatches() {
             ready: match.length - SYNC_FRAGMENTS_BEHIND >= match[0].signup_fragment // sync can answer now
         };
     });
+}
+
+// Whether each of the newest fragments arrived completely, oldest first
+function getRecentFragments(match) {
+    var recent = [];
+    if (!match[0] || match[0].signup_fragment == null) return recent;
+    for (var f = Math.max(match[0].signup_fragment, match.length - RECENT_FRAGMENTS - 2); f < match.length; f++) {
+        var complete = match[f] != null && match[f].full != null && match[f].delta != null;
+        if (complete || f < match.length - 2) recent.push(complete); // the newest two may still be uploading
+    }
+    return recent.slice(-RECENT_FRAGMENTS);
+}
+
+function getStats() {
+    var nowMs = Date.now();
+    var liveCount = refreshLiveViewers();
+    var viewers = countViewersByChannel();
+    var channels = (getAllowedChannels() || []).map(String);
+    for (var active in match_broadcasts) {
+        if (channels.indexOf(active) === -1) channels.push(active);
+    }
+    return {
+        viewers: liveCount,
+        peakViewers: stats.peakViewers,
+        peakTime: stats.peakTime,
+        uptime: nowMs - stats.started,
+        memoryBytes: process.memoryUsage().rss,
+        matchDataBytes: match_data_bytes,
+        matchDataLimit: MAX_MEMORY_BYTES,
+        requests: stats.requests,
+        syncs: stats.sync,
+        matchesStarted: stats.new_match_broadcasts,
+        errors: stats.err.reduce(function (a, b) { return a + b; }, 0),
+        channels: channels.map(function (channel) {
+            var match = match_broadcasts[channel] || [];
+            var lastUpload = getLastReceivedTime(match);
+            return {
+                channel: channel,
+                live: isChannelLive(match),
+                map: String(match[0] && match[0].map || ''),
+                viewers: viewers[channel] || 0,
+                lastUploadAgo: lastUpload ? nowMs - lastUpload : null,
+                recent: getRecentFragments(match)
+            };
+        })
+    };
 }
 
 function respondSimpleError(uri, response, code, explanation) {
@@ -520,11 +568,12 @@ function processRequestUnprotected(request, response) {
 
     var prime = path.shift();
 
-    // Public page that lists the live matches
-    if (prime == null || prime == '' || prime == 'index.html') {
-        var page = fs.readFileSync(PUBLIC_PAGE_FILE);
-        response.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'public, max-age=60' });
-        response.end(page);
+    // Public page (/), stats page (/stats) and the script they share
+    var file = PAGE_FILES[prime || ''];
+    if (file) {
+        var content = fs.readFileSync(file);
+        response.writeHead(200, { 'Content-Type': (file.endsWith('.js') ? 'text/javascript' : 'text/html') + '; charset=utf-8', 'Cache-Control': 'public, max-age=60' });
+        response.end(content);
         return;
     }
     if (prime == 'matches.json') {
@@ -533,84 +582,9 @@ function processRequestUnprotected(request, response) {
         return;
     }
 
-    // [FEATURE] STATS DASHBOARD
-    if (prime == 'stats') {
-        response.writeHead(200, { 'Content-Type': 'text/html', 'Cache-Control': CACHE_NEVER });
-
-        // Compute uptime
-        var nowMs = Date.now();
-        var uptime = Math.floor((nowMs - stats.started) / 1000);
-        var uptimeStr = Math.floor(uptime / 3600) + 'h ' + Math.floor((uptime % 3600) / 60) + 'm ' + (uptime % 60) + 's';
-
-        // Compute live viewers (seen in last 45 seconds)
-        var liveCount = refreshLiveViewers();
-
-        var errTotal = stats.err.reduce(function (a, b) { return a + (b || 0); }, 0);
-
-        var css = 'body{font-family:sans-serif;background:#111;color:#eee;padding:20px;margin:0;}' +
-            'h1{color:#4CAF50;margin-bottom:4px;}h2{color:#aaa;margin-top:24px;}' +
-            'table{width:100%;border-collapse:collapse;margin-top:8px;}' +
-            'th,td{padding:10px 14px;border:1px solid #333;text-align:left;}' +
-            'th{background:#222;color:#4CAF50;}' +
-            '.big{font-size:2.5em;font-weight:bold;color:#4CAF50;}' +
-            '.peak{font-size:1.1em;color:#ff9800;}';
-
-        var html = '<html><head><meta charset="UTF-8"><title>CSTV+ Stats</title>' +
-            '<link rel="icon" type="image/png" href="https://iili.io/qoaQTnp.png">' +
-            '<meta http-equiv="refresh" content="5">' +
-            '<style>' + css + '</style></head><body>';
-
-        html += '<h1>📡 CSTV+ Relay Status</h1>';
-        html += '<p><a href="/" style="color:#4CAF50">Live matches</a></p>';
-        html += '<p style="color:#666;font-size:0.85em">Auto-refreshes every 5s &nbsp;|&nbsp; Server time (IST): ' +
-            new Date().toLocaleString('en-IN', { timeZone: 'Asia/Kolkata', hour12: true }) + '</p>';
-
-        // Live viewers box
-        html += '<h2>👁 Live Viewers Right Now</h2>';
-        html += '<div class="big">' + liveCount + ' viewers</div>';
-        html += '<div class="peak">🏆 Peak: ' + stats.peakViewers + ' viewers';
-        if (stats.peakTime) html += ' &nbsp;at&nbsp; ' + stats.peakTime;
-        html += '</div>';
-
-        // General stats
-        html += '<h2>📊 Server Stats</h2>';
-        html += '<table><tr><th>Metric</th><th>Value</th></tr>';
-        html += '<tr><td>Uptime</td><td>' + uptimeStr + '</td></tr>';
-        html += '<tr><td>Memory Used</td><td>' + Math.round(process.memoryUsage().rss / 1048576) + ' MB</td></tr>';
-        html += '<tr><td>Match Data</td><td>' + Math.round(match_data_bytes / 1048576) + ' of ' + Math.round(MAX_MEMORY_BYTES / 1048576) + ' MB</td></tr>';
-        html += '<tr><td>Total Requests</td><td>' + stats.requests + '</td></tr>';
-        html += '<tr><td>Total Syncs</td><td>' + stats.sync + '</td></tr>';
-        html += '<tr><td>New Matches Started</td><td>' + stats.new_match_broadcasts + '</td></tr>';
-        html += '<tr><td>Errors</td><td>' + errTotal + '</td></tr>';
-        html += '</table>';
-
-        // Active channels with live viewer count per channel
-        html += '<h2>Channels</h2>';
-        html += '<table><tr><th>Channel</th><th>Status</th><th>Map</th><th>Live Viewers</th><th>Fragments</th><th>Latest Tick</th><th>Watch (CS2 console)</th></tr>';
-        var channels = (getAllowedChannels() || []).map(String);
-        for (var active in match_broadcasts) {
-            if (channels.indexOf(active) === -1) channels.push(active);
-        }
-        var viewersByChannel = countViewersByChannel();
-        var baseUrl = (request.headers['x-forwarded-proto'] == 'https' ? 'https' : 'http') + '://' + (request.headers.host || 'localhost:' + port);
-        channels.forEach(function (k) {
-            var match = match_broadcasts[k] || [];
-            var isLive = isChannelLive(match);
-            var newest = match[match.length - 1];
-            var chanViewers = viewersByChannel[k] || 0;
-            html += '<tr><td>' + escapeHtml(k) + '</td>' +
-                '<td style="color:' + (isLive ? '#4CAF50' : '#666') + ';font-weight:bold">' + (isLive ? 'LIVE' : 'OFFLINE') + '</td>' +
-                '<td>' + escapeHtml(match[0] && match[0].map || '-') + '</td>' +
-                '<td style="color:' + (chanViewers > 0 ? '#4CAF50' : '#666') + ';font-weight:bold">' + chanViewers + '</td>' +
-                '<td>' + match.length + '</td>' +
-                '<td>' + escapeHtml(newest && newest.tick || '-') + '</td>' +
-                '<td><code>playcast "' + escapeHtml(baseUrl + '/' + encodeURI(k)) + '"</code></td></tr>';
-        });
-        if (channels.length == 0) html += '<tr><td colspan="7" style="color:#666">No channels</td></tr>';
-        html += '</table>';
-
-        html += '</body></html>';
-        response.end(html);
+    if (prime == 'stats.json') {
+        response.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': CACHE_NEVER });
+        response.end(JSON.stringify(getStats()));
         return;
     }
 
