@@ -12,37 +12,37 @@ CS2 server  --- uploads match data --->  CSTV+ relay  --- streams to --->  Viewe
 - **Channel whitelist:** edit `channels.json` at any time, no restart needed
 - **Built to stay up:** limits on memory and upload size, and unexpected errors don't stop other matches
 
-## Quick Start
+## Setup
 
-You need [Node.js](https://nodejs.org) 18 or newer and an open TCP port (8080 by default).
+### 1. Install on your VPS
 
-**1. Start the relay**
+Use a VPS with **Ubuntu 24.04** and at least 2 GB RAM (4 GB for 10 matches). Connect to it over SSH and run:
 
 ```bash
-git clone https://github.com/rpkaul/cs2-playcast-cstv-plus.git
-cd cs2-playcast-cstv-plus
-node server.js
+curl -fsSL https://raw.githubusercontent.com/rpkaul/cs2-playcast-cstv-plus/main/install.sh | sudo bash
 ```
 
-**2. Start broadcasting** by adding this to your CS2 server's `server.cfg`:
+This installs everything and keeps the relay running after crashes and reboots. If your provider has a firewall, open TCP port 8080 there.
+
+To update later, run the same command between matches. Your channels and settings are kept.
+
+### 2. Configure your CS2 server
+
+Add this to `server.cfg`:
 
 ```cfg
 tv_enable 1
-tv_broadcast_url "http://YOUR_RELAY_IP:8080/streamA"
+tv_broadcast_url "http://YOUR_VPS_IP:8080/streamA"
 tv_broadcast 1
 ```
 
-If the server is already running, restart the broadcast with `tv_broadcast 0; tv_broadcast 1`.
-
-**3. Watch** by entering this in the CS2 console:
+Viewers enter this in the CS2 console:
 
 ```
-playcast "http://YOUR_RELAY_IP:8080/streamA"
+playcast "http://YOUR_VPS_IP:8080/streamA"
 ```
 
-**4. Check that it works** at `http://YOUR_RELAY_IP:8080/stats`. The channel should show **LIVE**.
-
-> Viewers can join once a few fragments have arrived. The stream runs several fragments behind the game (roughly 20 seconds) to keep playback smooth.
+Check that the channel shows **LIVE** at `http://YOUR_VPS_IP:8080/stats`. Viewers can join after a few fragments have arrived, and see the match roughly 20 seconds behind.
 
 ## Running 10 Servers
 
@@ -50,14 +50,14 @@ One relay handles all of them. Give each game server its own channel:
 
 | Game server | `tv_broadcast_url` | Viewers enter |
 | --- | --- | --- |
-| Server 1 | `"http://YOUR_RELAY_IP:8080/streamA"` | `playcast "http://YOUR_RELAY_IP:8080/streamA"` |
-| Server 2 | `"http://YOUR_RELAY_IP:8080/streamB"` | `playcast "http://YOUR_RELAY_IP:8080/streamB"` |
+| Server 1 | `"http://YOUR_VPS_IP:8080/streamA"` | `playcast "http://YOUR_VPS_IP:8080/streamA"` |
+| Server 2 | `"http://YOUR_VPS_IP:8080/streamB"` | `playcast "http://YOUR_VPS_IP:8080/streamB"` |
 | ... | ... | ... |
-| Server 10 | `"http://YOUR_RELAY_IP:8080/streamJ"` | `playcast "http://YOUR_RELAY_IP:8080/streamJ"` |
+| Server 10 | `"http://YOUR_VPS_IP:8080/streamJ"` | `playcast "http://YOUR_VPS_IP:8080/streamJ"` |
 
 `/stats` lists every channel with its `playcast` command ready to copy. Never point two servers at the same channel, because they overwrite each other.
 
-`streamA` to `streamJ` and `tournament1` are allowed by default. To use other names, edit `channels.json`; no restart is needed:
+`streamA` to `streamJ` and `tournament1` are allowed by default. To use other names, edit `channels.json`; no restart is needed. On the VPS it is in `/opt/cs2-playcast-cstv-plus`:
 
 ```json
 {
@@ -71,17 +71,17 @@ If an edit leaves the file invalid, the relay keeps using the last valid list. I
 
 ## Hosting with Cloudflare
 
-Cloudflare's free plan can publish the relay and serve viewers from its network. The relay still runs on a machine of yours. One of your game servers works, so this adds no hosting cost.
+Cloudflare's free plan can publish the relay and serve viewers from its network. The relay still runs on your VPS or one of your game servers.
 
 ```
-10 CS2 servers  --->  relay on your machine  --->  Cloudflare  --->  viewers
+10 CS2 servers  --->  relay on your VPS  --->  Cloudflare  --->  viewers
 ```
 
 You need a domain on Cloudflare. The plan is free; the domain is not.
 
 > **Check Cloudflare's terms first.** On non-Enterprise plans, Cloudflare may limit accounts that use its CDN for video or a disproportionate share of large files. Match data could fall under this, so have the direct relay address ready as a backup for important events.
 
-**1. Create the tunnel** on the relay machine, after [installing cloudflared](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/downloads/):
+**1. Create the tunnel** on the VPS, after [installing cloudflared](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/downloads/):
 
 ```bash
 cloudflared tunnel login
@@ -96,7 +96,7 @@ cloudflared tunnel run --url http://localhost:8080 cstv
 - **Cache eligibility:** Eligible for cache
 - **Edge TTL:** Use cache-control header if present, bypass cache if not
 
-**3. Block uploads from strangers.** Let game servers upload straight to `http://YOUR_RELAY_IP:8080/streamA`, and allow only their IP addresses through the firewall on port 8080. Then add a custom security rule with the action **Block**:
+**3. Block uploads from strangers.** Let game servers upload straight to `http://YOUR_VPS_IP:8080/streamA`, and allow only their IP addresses through the firewall on port 8080. Then add a custom security rule with the action **Block**:
 
 ```
 http.host eq "tv.example.com" and http.request.method eq "POST"
@@ -108,78 +108,9 @@ If the address opens in a browser but not in CS2, check Security Events in the C
 
 **Why not Cloudflare Workers?** The free plan allows 100,000 requests a day. Ten matches upload about 24,000 an hour, and each viewer adds about 2,400 more.
 
-## Hosting on a VPS
-
-You need one small Linux VPS. Choose **Ubuntu 24.04** in a location close to your viewers, with 2 GB RAM for 1 match or 4 GB for 10.
-
-**1. Connect to the VPS** from your PC:
-
-```bash
-ssh root@YOUR_VPS_IP
-```
-
-Run steps 2 to 4 on the VPS.
-
-**2. Install the relay**
-
-```bash
-apt update && apt install -y nodejs git ufw
-git clone https://github.com/rpkaul/cs2-playcast-cstv-plus.git /opt/cs2-playcast-cstv-plus
-useradd -r cstv
-```
-
-**3. Start it automatically**, including after a crash or reboot. Paste this as one block:
-
-```bash
-cat > /etc/systemd/system/cstv.service <<'EOT'
-[Unit]
-Description=CSTV+ Relay
-After=network.target
-
-[Service]
-User=cstv
-WorkingDirectory=/opt/cs2-playcast-cstv-plus
-ExecStart=/usr/bin/node server.js
-Restart=always
-RestartSec=1
-
-[Install]
-WantedBy=multi-user.target
-EOT
-systemctl daemon-reload
-systemctl enable --now cstv
-```
-
-**4. Open the firewall**
-
-```bash
-ufw allow OpenSSH
-ufw allow 8080/tcp
-ufw enable
-```
-
-If your provider has its own firewall in its control panel, open TCP port 8080 there too.
-
-**5. Check it** at `http://YOUR_VPS_IP:8080/stats`. You should see the list of channels.
-
-**6. Broadcast and watch** as in the [Quick Start](#quick-start), using your VPS IP as `YOUR_RELAY_IP`.
-
-| Task | Command |
-| --- | --- |
-| See live logs | `journalctl -u cstv -f` |
-| Check status | `systemctl status cstv` |
-| Restart | `systemctl restart cstv` |
-| Update | `cd /opt/cs2-playcast-cstv-plus && git pull && systemctl restart cstv` |
-
-Update and restart only between matches. Match data is kept in memory, so a restart interrupts live broadcasts.
-
-**Bandwidth:** every viewer downloads the match from your VPS, so check its monthly traffic limit. As a rough, unmeasured estimate, plan for 1 Mbit/s per viewer, or about 45 GB an hour for 100 viewers.
-
-**Before a public event**, read [Security](#security). With only the steps above, anyone who knows your IP and a channel name can overwrite your stream.
-
 ## Settings
 
-All settings are optional environment variables. In the service file, add them under `[Service]` as `Environment=PORT=9000`.
+All settings are optional. To change one, open `/etc/systemd/system/cstv.service`, add a line such as `Environment=MAX_MEMORY_MB=2048` under `[Service]`, then run `systemctl daemon-reload && systemctl restart cstv`. `PORT` already has a line there.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
@@ -218,6 +149,7 @@ With this setup, leave `:8080` out of the broadcast and playcast URLs.
 | Problem | What to check |
 | --- | --- |
 | Channel isn't on `/stats` | Is `tv_broadcast_url` correct, and can the game server reach the relay's port? |
+| Relay isn't running | See the logs with `journalctl -u cstv -n 50` |
 | Log says `Rejected unauthorized channel` | Add the channel name to `channels.json` |
 | Channel shows **OFFLINE** | No data for 30 seconds. Restart the broadcast with `tv_broadcast 0; tv_broadcast 1` |
 | `playcast` doesn't connect | Wait for a few fragments to arrive, then check the channel name and firewall |
