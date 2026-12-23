@@ -1,0 +1,213 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Live CS2 matches</title>
+<meta name="description" content="Watch live Counter-Strike 2 matches inside the game with playcast.">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' fill='%23b5482f'/%3E%3Cpath d='M5 3.5v9L12.5 8z' fill='%23fff'/%3E%3C/svg%3E">
+<style>
+:root {
+    --concrete: #dde3e6;
+    --ink: #15232d;
+    --slate: #465763;
+    --band: #3b4a57;
+    --on-band: #fff;
+    --gutter: clamp(1.25rem, 5vw, 5rem);
+    color-scheme: light;
+}
+* { box-sizing: border-box; margin: 0; }
+body {
+    background: var(--concrete);
+    color: var(--ink);
+    font: 400 1.125rem/1.5 Bahnschrift, "DIN Alternate", "Roboto Condensed", "Segoe UI", sans-serif;
+}
+header { padding: 2.5rem var(--gutter) 2rem; }
+h1 { font-size: clamp(1.75rem, 4vw, 2.5rem); font-weight: 600; line-height: 1.15; }
+#status { color: var(--slate); margin-top: .35rem; }
+
+.match {
+    background: var(--band);
+    color: var(--on-band);
+    padding: 1.5rem var(--gutter) 1.75rem;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    column-gap: 2rem;
+    align-items: end;
+}
+.map {
+    font-size: clamp(3.25rem, 11vw, 8rem);
+    font-weight: 700;
+    font-stretch: 75%;
+    line-height: .95;
+    letter-spacing: -.02em;
+    overflow-wrap: anywhere;
+}
+.about { font-size: 1.25rem; margin-top: .6rem; }
+.watch { display: grid; gap: .75rem; justify-items: end; }
+code { font: 400 1rem/1.4 Consolas, Menlo, monospace; overflow-wrap: anywhere; user-select: all; }
+button {
+    font: inherit;
+    font-weight: 600;
+    min-width: 11.5rem;
+    padding: .8rem 1.5rem;
+    border: 0;
+    border-radius: 3px;
+    background: var(--on-band);
+    color: var(--band);
+    cursor: pointer;
+}
+.dark-text button { color: #fff; }
+button:hover { text-decoration: underline; text-underline-offset: .2em; }
+button:focus-visible { outline: 3px solid var(--on-band); outline-offset: 3px; }
+
+#empty { padding: 1rem var(--gutter) 3rem; max-width: 60rem; }
+#empty p:first-child { font-size: clamp(2.5rem, 8vw, 5.5rem); font-weight: 700; font-stretch: 75%; line-height: 1; margin-bottom: 1rem; }
+
+.how { padding: 3rem var(--gutter) 4rem; }
+.how h2 { font-size: 1.5rem; font-weight: 600; margin-bottom: 1rem; }
+.how ol { padding-left: 1.4rem; max-width: 38rem; display: grid; gap: .6rem; }
+.how li::marker { font-weight: 700; }
+.how p { margin-top: 1.25rem; max-width: 38rem; color: var(--slate); }
+kbd { font: inherit; font-weight: 700; }
+[hidden] { display: none !important; }
+
+@media (max-width: 760px) {
+    .match { grid-template-columns: minmax(0, 1fr); row-gap: 1.25rem; }
+    .watch { justify-items: stretch; }
+    button { width: 100%; }
+}
+</style>
+</head>
+<body>
+<header>
+    <h1>Live CS2 matches</h1>
+    <p id="status" role="status">Looking for live matches</p>
+</header>
+
+<main>
+    <div id="matches"></div>
+    <div id="empty" hidden>
+        <p>No match is live</p>
+        <p>Leave this page open. Matches appear here within a few seconds of starting.</p>
+    </div>
+
+    <section class="how">
+        <h2>How to watch</h2>
+        <ol>
+            <li>In CS2, open Settings, then Game, and turn on the developer console.</li>
+            <li>Copy the playcast command of a match on this page.</li>
+            <li>Press <kbd>~</kbd> in CS2, paste the command and press <kbd>Enter</kbd>.</li>
+        </ol>
+        <p>You watch inside the game, roughly 20 seconds behind the players.</p>
+    </section>
+</main>
+<noscript><p style="padding:1rem">Turn on JavaScript to see the live matches.</p></noscript>
+
+<template id="match">
+    <article class="match">
+        <div>
+            <h2 class="map"></h2>
+            <p class="about"></p>
+        </div>
+        <div class="watch">
+            <code></code>
+            <button type="button">Copy playcast</button>
+        </div>
+    </article>
+</template>
+
+<script>
+"use strict";
+const REFRESH_MS = 5000;
+const INK = '#15232d';
+// [name, band colour, text colour]
+const MAPS = {
+    ancient: ['Ancient', '#2f6b4f'], anubis: ['Anubis', '#1b7373'], cache: ['Cache', '#66702b'],
+    dust2: ['Dust II', '#dba05a', INK], inferno: ['Inferno', '#b5482f'], italy: ['Italy', '#a65a2a'],
+    mirage: ['Mirage', '#e8c06a', INK], nuke: ['Nuke', '#33658a'], office: ['Office', '#5b6f82'],
+    overpass: ['Overpass', '#55683a'], train: ['Train', '#7b4a33'], vertigo: ['Vertigo', '#9cc4de', INK]
+};
+const list = document.getElementById('matches');
+const statusLine = document.getElementById('status');
+const cards = new Map(); // channel -> elements
+
+function describeMap(raw) {
+    const file = String(raw || '').split('/').pop().replace(/^(de|cs|ar)_/, '');
+    if (Object.hasOwn(MAPS, file)) return MAPS[file];
+    const name = file.replace(/_/g, ' ').trim();
+    return [name ? name[0].toUpperCase() + name.slice(1) : 'CS2 match', '#3b4a57'];
+}
+
+// navigator.clipboard only exists on https, and relays are often opened as http://IP:8080
+async function copy(text) {
+    if (navigator.clipboard && window.isSecureContext) {
+        try { await navigator.clipboard.writeText(text); return true; } catch { /* try the older way */ }
+    }
+    const box = document.createElement('textarea');
+    box.value = text;
+    box.style.cssText = 'position:fixed;top:0;opacity:0';
+    document.body.append(box);
+    box.select();
+    let ok = false;
+    try { ok = document.execCommand('copy'); } catch { /* reported below */ }
+    box.remove();
+    return ok;
+}
+
+function createCard(channel) {
+    const el = document.getElementById('match').content.firstElementChild.cloneNode(true);
+    const code = el.querySelector('code'), button = el.querySelector('button');
+    code.textContent = 'playcast "' + location.origin + '/' + encodeURIComponent(channel) + '"';
+    button.setAttribute('aria-label', 'Copy playcast command for ' + channel);
+    let timer;
+    button.addEventListener('click', async () => {
+        const ok = await copy(code.textContent);
+        button.focus();
+        button.textContent = ok ? 'Copied' : 'Select it above';
+        if (!ok) getSelection().selectAllChildren(code);
+        clearTimeout(timer);
+        timer = setTimeout(() => { button.textContent = 'Copy playcast'; }, 2500);
+    });
+    return { el, map: el.querySelector('.map'), about: el.querySelector('.about') };
+}
+
+function setText(el, text) { if (el.textContent !== text) el.textContent = text; }
+
+function show(matches) {
+    const live = new Set(matches.map(m => m.channel));
+    for (const [channel, card] of cards) {
+        if (!live.has(channel)) { card.el.remove(); cards.delete(channel); }
+    }
+    matches.forEach((m, i) => {
+        let card = cards.get(m.channel);
+        if (!card) cards.set(m.channel, card = createCard(m.channel));
+        const [name, band, text] = describeMap(m.map);
+        setText(card.map, name);
+        const viewers = m.viewers === 1 ? '1 viewer' : m.viewers + ' viewers';
+        setText(card.about, m.ready ? `${m.channel}, ${viewers}` : `${m.channel}, starting in a few seconds`);
+        card.el.style.setProperty('--band', band);
+        card.el.style.setProperty('--on-band', text || '#fff');
+        card.el.classList.toggle('dark-text', Boolean(text));
+        if (list.children[i] !== card.el) list.insertBefore(card.el, list.children[i] || null);
+    });
+    document.getElementById('empty').hidden = matches.length > 0;
+    const count = matches.length === 1 ? '1 match' : matches.length + ' matches';
+    setText(statusLine, matches.length ? `${count} on now` : 'Checking every few seconds');
+    document.title = matches.length ? `${count} live, CS2` : 'Live CS2 matches';
+}
+
+async function refresh() {
+    try {
+        const res = await fetch('/matches.json', { signal: AbortSignal.timeout(8000) });
+        if (!res.ok) throw new Error(res.status);
+        show((await res.json()).matches);
+    } catch {
+        setText(statusLine, "Can't reach the server. Trying again every few seconds.");
+    }
+    setTimeout(refresh, REFRESH_MS);
+}
+refresh();
+</script>
+</body>
+</html>

@@ -25,6 +25,7 @@ var querystring = require('querystring');
 var fs = require('fs');
 var path = require('path');
 
+var PUBLIC_PAGE_FILE = path.join(__dirname, 'index.html');
 var CHANNELS_FILE = path.join(__dirname, 'channels.json');
 var lastGoodChannels = null;
 function getAllowedChannels() {
@@ -102,6 +103,7 @@ var stats = {	// Various stats that developers might want to track in their prod
 
 
 var VIEWER_TIMEOUT_MS = 45000;     // a viewer is "live" if seen within this window
+var SYNC_FRAGMENTS_BEHIND = 6;     // new viewers start this many fragments behind the newest one
 var BROADCAST_TIMEOUT_MS = 30000;  // a channel is "LIVE" if it received data within this window
 
 var viewerEntries = 0; // number of keys in stats.liveViewers
@@ -196,6 +198,39 @@ function getLastReceivedTime(broadcasted_match) {
     return 0;
 }
 
+function countViewersByChannel() {
+    var counts = Object.create(null);
+    for (var ip in stats.liveViewers) {
+        var channel = stats.liveViewers[ip].channel;
+        counts[channel] = (counts[channel] || 0) + 1;
+    }
+    return counts;
+}
+
+function isChannelLive(match) {
+    return Date.now() - getLastReceivedTime(match) < BROADCAST_TIMEOUT_MS;
+}
+
+// Live matches for the public page, in the order of channels.json
+function getLiveMatches() {
+    var order = getAllowedChannels() || [];
+    var viewers = countViewersByChannel();
+    return Object.keys(match_broadcasts).filter(function (channel) {
+        var match = match_broadcasts[channel];
+        return match[0] && match[0].start != null && isChannelLive(match);
+    }).sort(function (a, b) {
+        return order.indexOf(a) - order.indexOf(b);
+    }).map(function (channel) {
+        var match = match_broadcasts[channel];
+        return {
+            channel: channel,
+            map: String(match[0].map || ''),
+            viewers: viewers[channel] || 0,
+            ready: match.length - SYNC_FRAGMENTS_BEHIND >= match[0].signup_fragment // sync can answer now
+        };
+    });
+}
+
 function respondSimpleError(uri, response, code, explanation) {
     // if( uri ) console.log( uri + " => " + code + " " + explanation );
     response.writeHead(code, { 'X-Reason': explanation.replace(/[^\x20-\x7e]/g, '?'), 'Cache-Control': code == 404 ? CACHE_SHORT : CACHE_NEVER });
@@ -247,7 +282,7 @@ function respondMatchBroadcastSync(param, response, broadcasted_match, token_red
             // if we don't, then legit in-sync clients will often hit CDN-cached 404 on buffered fragments
             // [PATCH] DELAY: ~20 Seconds (High Stability).
             // Original: fragment = Math.max( 0, broadcasted_match.length - 8 );
-            fragment = Math.max(0, broadcasted_match.length - 6);
+            fragment = Math.max(0, broadcasted_match.length - SYNC_FRAGMENTS_BEHIND);
 
             if (fragment >= 0 && fragment >= match_field_0.signup_fragment) {
                 // can't serve anything before the start fragment
@@ -485,8 +520,16 @@ function processRequestUnprotected(request, response) {
 
     var prime = path.shift();
 
+    // Public page that lists the live matches
     if (prime == null || prime == '' || prime == 'index.html') {
-        respondSimpleError(uri, response, 401, 'Unauthorized');
+        var page = fs.readFileSync(PUBLIC_PAGE_FILE);
+        response.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'public, max-age=60' });
+        response.end(page);
+        return;
+    }
+    if (prime == 'matches.json') {
+        response.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'public, max-age=2' });
+        response.end(JSON.stringify({ matches: getLiveMatches() }));
         return;
     }
 
@@ -547,15 +590,11 @@ function processRequestUnprotected(request, response) {
         for (var active in match_broadcasts) {
             if (channels.indexOf(active) === -1) channels.push(active);
         }
-        var viewersByChannel = Object.create(null);
-        for (var vip in stats.liveViewers) {
-            var watching = stats.liveViewers[vip].channel;
-            viewersByChannel[watching] = (viewersByChannel[watching] || 0) + 1;
-        }
+        var viewersByChannel = countViewersByChannel();
         var baseUrl = (request.headers['x-forwarded-proto'] == 'https' ? 'https' : 'http') + '://' + (request.headers.host || 'localhost:' + port);
         channels.forEach(function (k) {
             var match = match_broadcasts[k] || [];
-            var isLive = nowMs - getLastReceivedTime(match) < BROADCAST_TIMEOUT_MS;
+            var isLive = isChannelLive(match);
             var newest = match[match.length - 1];
             var chanViewers = viewersByChannel[k] || 0;
             html += '<tr><td>' + escapeHtml(k) + '</td>' +

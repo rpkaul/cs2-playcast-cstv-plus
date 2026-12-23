@@ -1,6 +1,6 @@
 # CSTV+ Relay for Counter-Strike 2
 
-Stream CS2 matches to viewers in-game with `tv_broadcast` and `playcast`, without using your game server's bandwidth. One Node.js file, no dependencies, no database.
+Stream CS2 matches to viewers in-game with `tv_broadcast` and `playcast`, without using your game server's bandwidth. Plain Node.js, no dependencies, no database.
 
 ```
 CS2 server  --- uploads match data --->  CSTV+ relay  --- streams to --->  Viewers
@@ -8,7 +8,8 @@ CS2 server  --- uploads match data --->  CSTV+ relay  --- streams to --->  Viewe
 ```
 
 - **10+ matches at once:** each match gets its own channel and `playcast` command on the same port
-- **Live dashboard:** status, map, viewers and the `playcast` command for every channel at `/stats`
+- **Public match page:** viewers see every live match and copy its `playcast` command at `/`
+- **Live dashboard:** channel status, viewers, memory use and server health at `/stats`
 - **Channel whitelist:** edit `channels.json` at any time, no restart needed
 - **Built to stay up:** limits on memory and upload size, and unexpected errors don't stop other matches
 
@@ -42,6 +43,8 @@ Viewers don't need the password. They enter this in the CS2 console:
 ```
 playcast "http://YOUR_VPS_IP:8080/streamA"
 ```
+
+Or send them to `http://YOUR_VPS_IP:8080`, which lists all live matches with a copy button. To change how it looks, edit `index.html`.
 
 Check that the channel shows **LIVE** at `http://YOUR_VPS_IP:8080/stats`. Viewers can join after a few fragments have arrived, and see the match roughly 20 seconds behind.
 
@@ -137,7 +140,7 @@ Installs made before passwords existed keep working without one. To add one, run
 curl -fsSL https://raw.githubusercontent.com/rpkaul/cs2-playcast-cstv-plus/main/install.sh | sudo SET_PASSWORD=1 bash
 ```
 
-Over plain `http` the password is sent unencrypted. For extra protection, also allow uploads only from your game servers' IP addresses. The `/stats` page is public.
+Over plain `http` the password is sent unencrypted. For extra protection, also allow uploads only from your game servers' IP addresses. The match page and `/stats` are public and show your channel names, so anyone who opens them can watch.
 
 If you start the relay yourself with `node server.js`, there is no password unless you set `UPLOAD_PASSWORD`.
 
