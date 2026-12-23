@@ -16,9 +16,11 @@
 // implemented.
 //
 
+"use strict";
+
 var http = require('http');
 var zlib = require('zlib');
-var url = require('url');
+var querystring = require('querystring');
 var fs = require('fs');
 var path = require('path');
 
@@ -32,12 +34,12 @@ function getAllowedChannels() {
     }
 }
 
-"use strict";
-var port = 8080;
+var port = parseInt(process.env.PORT, 10) || 8080;
 
 // In-memory storage of all match broadcast fragments, metadata, etc.
 // Can easily hold many matches in-memory on modern computers, especially with compression
-var match_broadcasts = {};
+// (no prototype, so channel names like "__proto__" can't resolve to built-ins and bypass the whitelist)
+var match_broadcasts = Object.create(null);
 
 // Example of how to support token_redirect (for CDN, unified playcast URL for the whole event, etc.)
 var token_redirect_for_example = null;
@@ -45,18 +47,55 @@ var token_redirect_for_example = null;
 var stats = {	// Various stats that developers might want to track in their production environments
     post_field: 0, get_field: 0, get_start: 0, get_frag_meta: 0,
     sync: 0, not_found: 0, new_match_broadcasts: 0,
-    err: [0, 0, 0, 0],
+    err: [0, 0, 0, 0, 0],
     requests: 0, started: Date.now(), version: 1,
-    // [FEATURE] LIVE VIEWERS: track unique IPs that synced recently
-    liveViewers: {},   // { ip: lastSeenMs }
+    // [FEATURE] LIVE VIEWERS: track unique IPs that synced or fetched fragments recently
+    liveViewers: Object.create(null),   // { ip: { channel, time } }
     peakViewers: 0,    // all-time max concurrent viewers
     peakTime: null     // IST timestamp of peak
 };
 
 
+var VIEWER_TIMEOUT_MS = 45000;     // a viewer is "live" if seen within this window
+var BROADCAST_TIMEOUT_MS = 30000;  // a channel is "LIVE" if it received data within this window
+
+function recordViewer(request, channel) {
+    var ip = (request.headers['x-forwarded-for'] || request.socket.remoteAddress || 'unknown').split(',')[0].trim();
+    stats.liveViewers[ip] = { channel: channel, time: Date.now() };
+}
+
+// Drops expired viewers, updates the peak, and returns the current live viewer count
+function refreshLiveViewers() {
+    var cutoff = Date.now() - VIEWER_TIMEOUT_MS;
+    var liveCount = 0;
+    for (var ip in stats.liveViewers) {
+        if (stats.liveViewers[ip].time > cutoff) liveCount++;
+        else delete stats.liveViewers[ip];
+    }
+    if (liveCount > stats.peakViewers) {
+        stats.peakViewers = liveCount;
+        stats.peakTime = new Date().toLocaleString('en-IN', { timeZone: 'Asia/Kolkata', hour12: true });
+    }
+    return liveCount;
+}
+setInterval(refreshLiveViewers, 5000).unref(); // keep the peak accurate even when nobody has /stats open
+
+function escapeHtml(value) {
+    return String(value).replace(/[&<>"']/g, function (c) { return '&#' + c.charCodeAt(0) + ';'; });
+}
+
+function getLastReceivedTime(broadcasted_match) {
+    // the newest fragment may still be uploading and have no timestamp yet
+    for (var f = broadcasted_match.length - 1; f >= 0; f--) {
+        if (broadcasted_match[f] && broadcasted_match[f].timestamp)
+            return broadcasted_match[f].timestamp;
+    }
+    return 0;
+}
+
 function respondSimpleError(uri, response, code, explanation) {
     // if( uri ) console.log( uri + " => " + code + " " + explanation );
-    response.writeHead(code, { 'X-Reason': explanation });
+    response.writeHead(code, { 'X-Reason': explanation.replace(/[^\x20-\x7e]/g, '?') });
     response.end();
 }
 
@@ -64,13 +103,13 @@ function checkFragmentCdnDelayElapsed(fragmentRec) {
     // Validate that any injected CDN delay has elapsed
     if (fragmentRec.cdndelay) {
         if (!fragmentRec.timestamp) {
-            console.log("Refusing to serve cdndelay " + field + " without timestamp");
+            console.log("Refusing to serve cdndelay fragment without timestamp");
             return false;
         }
         else {
             var iusElapsedLiveMilliseconds = Date.now().valueOf() - (fragmentRec.cdndelay + fragmentRec.timestamp.valueOf());
             if (iusElapsedLiveMilliseconds < 0) {
-                console.log("Refusing to serve cdndelay " + field + " due to " + iusElapsedLiveMilliseconds + " ms of delay remaining");
+                console.log("Refusing to serve cdndelay fragment due to " + iusElapsedLiveMilliseconds + " ms of delay remaining");
                 return false; // refuse to serve the blob due to artificial CDN delay
             }
         }
@@ -85,7 +124,7 @@ function isSyncReady(f) {
 
 function getMatchBroadcastEndTick(broadcasted_match) {
     for (var f = broadcasted_match.length - 1; f >= 0; f--) {
-        if (broadcasted_match[f].endtick)
+        if (broadcasted_match[f] && broadcasted_match[f].endtick)
             return broadcasted_match[f].endtick;
     }
     return 0;
@@ -97,7 +136,7 @@ function respondMatchBroadcastSync(param, response, broadcasted_match, token_red
 
     var match_field_0 = broadcasted_match[0];
     if (match_field_0 != null && match_field_0.start != null) {
-        var fragment = param.query.fragment, frag = null;
+        var fragment = param.query.fragment == null ? null : parseInt(param.query.fragment, 10), frag = null;
 
         if (fragment == null) {
             // skip the last 3-4 fragments, to let the front-running clients get 404, and CDN wait for 3+ seconds, and re-try that fragment again
@@ -115,7 +154,7 @@ function respondMatchBroadcastSync(param, response, broadcasted_match, token_red
             }
         }
         else {
-            if (fragment < match_field_0.signup_fragment)
+            if (!(fragment >= match_field_0.signup_fragment)) // also covers a non-numeric fragment
                 fragment = match_field_0.signup_fragment;
 
             for (; fragment < broadcasted_match.length; fragment++) {
@@ -139,7 +178,7 @@ function respondMatchBroadcastSync(param, response, broadcasted_match, token_red
                 endtick: frag.endtick,
                 maxtick: getMatchBroadcastEndTick(broadcasted_match),
                 rtdelay: (nowMs - frag.timestamp) / 1000, // delay of this fragment from real-time, in seconds
-                rcvage: (nowMs - broadcasted_match[broadcasted_match.length - 1].timestamp) / 1000, // Receive age: how many seconds since relay last received data from game server
+                rcvage: (nowMs - getLastReceivedTime(broadcasted_match)) / 1000, // Receive age: how many seconds since relay last received data from game server
                 fragment: fragment,
                 signup_fragment: match_field_0.signup_fragment,
                 tps: match_field_0.tps,
@@ -208,9 +247,12 @@ function postField(request, param, response, broadcasted_match, fragment, field)
         }
     }
 
-    for (q in param.query) {
+    // Hold on to this record: a new start can clear the channel while this upload is still in flight
+    var fragmentRec = broadcasted_match[fragment];
+
+    for (var q in param.query) {
         var v = param.query[q], n = parseInt(v);
-        broadcasted_match[fragment][q] = (v == n ? n : v);
+        fragmentRec[q] = (v == n ? n : v);
     }
 
     var body = [];
@@ -223,25 +265,25 @@ function postField(request, param, response, broadcasted_match, fragment, field)
 
         var originCdnDelay = request.headers['x-origin-delay'];
         if (originCdnDelay && parseInt(originCdnDelay) > 0) {	// CDN delay must match for both fragments, overwrite is ok
-            broadcasted_match[fragment].cdndelay = parseInt(originCdnDelay);
+            fragmentRec.cdndelay = parseInt(originCdnDelay);
         }
 
         zlib.gzip(totalBuffer, function (error, compressedBlob) {
-            // [PATCH] SAFETY CHECK: If the match was cleared while we were zipping, ignore this.
-            if (!broadcasted_match[fragment]) return;
+            // [PATCH] SAFETY CHECK: If the match was cleared while we were receiving or zipping, ignore this.
+            if (broadcasted_match[fragment] !== fragmentRec) return;
 
             if (error) {
                 console.log("Cannot gzip " + totalBuffer.length + " bytes: " + error);
-                broadcasted_match[fragment][field] = totalBuffer;
+                fragmentRec[field] = totalBuffer;
             }
             else {
                 //console.log(fragment + "/" + field + " " + totalBuffer.length + " bytes, compressed " + compressedBlob.length + " to " + ( 100 * compressedBlob.length / totalBuffer.length ).toFixed(1) + "%" );
-                broadcasted_match[fragment][field + "_ungzlen"] = totalBuffer.length;
-                broadcasted_match[fragment][field] = compressedBlob;
+                fragmentRec[field + "_ungzlen"] = totalBuffer.length;
+                fragmentRec[field] = compressedBlob;
             }
 
             // flag the fragment as received and ready for ingestion by CDN (provided "originCdnDelay" is satisfied)
-            broadcasted_match[fragment].timestamp = Date.now();
+            fragmentRec.timestamp = Date.now();
         });
     });
 }
@@ -262,7 +304,7 @@ function serveBlob(request, response, fragmentRec, field) {
         // we have data to serve
         if (Buffer.isBuffer(blob)) {
             // https://www.w3.org/Protocols/rfc2616/rfc2616-sec14.html#sec14.11
-            headers = { 'Content-Type': 'application/octet-stream' };
+            var headers = { 'Content-Type': 'application/octet-stream' };
 
             if (ungzipped_length) {
                 headers['Content-Encoding'] = 'gzip';
@@ -306,8 +348,10 @@ function processRequestUnprotected(request, response) {
     // https://nodejs.org/api/http.html#http_class_http_incomingmessage
     var uri = decodeURI(request.url);
 
-    var param = url.parse(uri, true);
-    var path = param.pathname.split("/");
+    var queryStart = request.url.indexOf('?');
+    var pathname = queryStart < 0 ? request.url : request.url.slice(0, queryStart);
+    var param = { query: querystring.parse(queryStart < 0 ? '' : request.url.slice(queryStart + 1)) };
+    var path = decodeURI(pathname).split("/");
     path.shift(); // the first element is always empty, because the path starts with /
     response.httpVersion = '1.0';
 
@@ -327,17 +371,8 @@ function processRequestUnprotected(request, response) {
         var uptime = Math.floor((nowMs - stats.started) / 1000);
         var uptimeStr = Math.floor(uptime / 3600) + 'h ' + Math.floor((uptime % 3600) / 60) + 'm ' + (uptime % 60) + 's';
 
-        // Compute live viewers (synced in last 45 seconds)
-        var liveCount = 0;
-        for (var ip in stats.liveViewers) {
-            if (nowMs - stats.liveViewers[ip] < 45000) liveCount++;
-        }
-
-        // Update peak
-        if (liveCount > stats.peakViewers) {
-            stats.peakViewers = liveCount;
-            stats.peakTime = new Date().toLocaleString('en-IN', { timeZone: 'Asia/Kolkata', hour12: true });
-        }
+        // Compute live viewers (seen in last 45 seconds)
+        var liveCount = refreshLiveViewers();
 
         var errTotal = stats.err.reduce(function (a, b) { return a + (b || 0); }, 0);
 
@@ -377,9 +412,8 @@ function processRequestUnprotected(request, response) {
 
         // Active channels with live viewer count per channel
         html += '<h2>Active Channels</h2>';
-        html += '<table><tr><th>Channel</th><th>Live Viewers</th><th>Fragments</th><th>Latest Tick</th></tr>';
+        html += '<table><tr><th>Channel</th><th>Status</th><th>Live Viewers</th><th>Fragments</th><th>Latest Tick</th></tr>';
         var activeCount = 0;
-        var cutoff = nowMs - 45000;
         for (var k in match_broadcasts) {
             if (match_broadcasts[k]) {
                 activeCount++;
@@ -390,13 +424,15 @@ function processRequestUnprotected(request, response) {
                 var chanViewers = 0;
                 for (var vip in stats.liveViewers) {
                     var v = stats.liveViewers[vip];
-                    if (v && v.channel === k && v.time > cutoff) chanViewers++;
+                    if (v.channel === k) chanViewers++;
                 }
                 var vcol = '<td style="color:' + (chanViewers > 0 ? '#4CAF50' : '#666') + ';font-weight:bold">' + chanViewers + '</td>';
-                html += '<tr><td>' + k + '</td>' + vcol + '<td>' + mlen + '</td><td>' + lastTick + '</td></tr>';
+                var isLive = nowMs - getLastReceivedTime(match_broadcasts[k]) < BROADCAST_TIMEOUT_MS;
+                var status = '<td style="color:' + (isLive ? '#4CAF50' : '#666') + ';font-weight:bold">' + (isLive ? 'LIVE' : 'OFFLINE') + '</td>';
+                html += '<tr><td>' + escapeHtml(k) + '</td>' + status + vcol + '<td>' + mlen + '</td><td>' + escapeHtml(lastTick) + '</td></tr>';
             }
         }
-        if (activeCount == 0) html += '<tr><td colspan="4" style="color:#666">No active streams</td></tr>';
+        if (activeCount == 0) html += '<tr><td colspan="5" style="color:#666">No active streams</td></tr>';
         html += '</table>';
 
         html += '</body></html>';
@@ -452,8 +488,7 @@ function processRequestUnprotected(request, response) {
                     respondMatchBroadcastSync(param, response, match_broadcasts[token_redirect_for_example], token_redirect_for_example);
                     stats.sync++;
                     // [FEATURE] LIVE VIEWERS: record this IP as active
-                    var ip1 = (request.headers['x-forwarded-for'] || request.connection.remoteAddress || 'unknown').split(',')[0].trim();
-                    stats.liveViewers[ip1] = { channel: token_redirect_for_example, time: Date.now() };
+                    recordViewer(request, token_redirect_for_example);
                 }
                 else {
                     respondSimpleError(uri, response, 404, "match_broadcast " + prime + " not found and no valid token_redirect");
@@ -499,8 +534,7 @@ function processRequestUnprotected(request, response) {
             respondMatchBroadcastSync(param, response, broadcasted_match);
             stats.sync++;
             // [FEATURE] LIVE VIEWERS: record this IP as active
-            var ip2 = (request.headers['x-forwarded-for'] || request.connection.remoteAddress || 'unknown').split(',')[0].trim();
-            stats.liveViewers[ip2] = { channel: prime, time: Date.now() };
+            recordViewer(request, prime);
         }
         else {
             respondSimpleError(uri, response, 405, "Fragment is not an int or sync");
@@ -535,6 +569,7 @@ function processRequestUnprotected(request, response) {
         }
         else {
             getField(request, response, broadcasted_match, fragment, field);
+            recordViewer(request, prime); // clients keep fetching fragments after their initial sync
             stats.get_field++;
         }
     }
@@ -548,11 +583,19 @@ function processRequest(request, response) {
         console.log((new Date).toUTCString() + " Exception when processing request " + request.url);
         console.log(err);
         console.log(err.stack);
+        // always answer, otherwise the client hangs until it times out
+        if (!response.headersSent)
+            respondSimpleError(request.url, response, err instanceof URIError ? 400 : 500, "Could not process request");
+        else
+            response.end();
     }
 }
 
-var newServer = http.createServer(processRequest).listen(port);
-if (newServer)
+var newServer = http.createServer(processRequest);
+newServer.on('error', function (err) {
+    console.log((new Date()).toUTCString() + " Server error on port " + port + ": " + err.message);
+    if (!newServer.listening) process.exit(1);
+});
+newServer.listen(port, function () {
     console.log((new Date()).toUTCString() + " Started in " + __dirname + " on port " + port);
-else
-    console.log((new Date()).toUTCString() + " Failed to start on port " + port);
+});

@@ -8,7 +8,7 @@ This server acts as a middleman between your CS2 game servers and your viewers. 
 - **Zero Dependencies:** Written in pure Node.js, no `npm install` needed.
 - **In-Memory Storage:** Extremely fast broadcasting, no database required. 
 - **Multi-Channel Support:** Host multiple simultaneous matches on the same port (e.g. `streamA`, `streamB`).
-- **Live Stats Dashboard:** Built-in web dashboard at `/stats` showing server uptime, bandwidth, live viewer counts per channel, and stream health.
+- **Live Stats Dashboard:** Built-in web dashboard at `/stats` showing server uptime, live viewer counts per channel, and stream health.
 - **Hot-Reload Whitelist:** Only allow specific channels to be created to prevent bot spam, configurable on-the-fly via `channels.json`.
 - **Lowest Latency Possible:** Designed to serve chunks the instant they arrive from the CS2 server.
 
@@ -43,6 +43,8 @@ This server acts as a middleman between your CS2 game servers and your viewers. 
    - **Stop the server:** While attached, press `Ctrl + C`, then type `exit` to close the screen session.
 
    *(Alternatively, you can use `pm2 start server.js --name cstv` if you have PM2 installed).*
+
+   The server listens on port `8080` by default. Set the `PORT` environment variable to change it, e.g. `PORT=9000 node server.js`.
 
 ## CS2 Game Server Configuration
 
