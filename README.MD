@@ -1,52 +1,68 @@
-# CSTV+ Relay (Node.js)
+# CSTV+ Relay for Counter-Strike 2
 
-A lightweight, zero-dependency Node.js relay server for Counter-Strike 2 CSTV+ broadcasting.
+Stream CS2 matches to viewers in-game with `tv_broadcast` and `playcast`, without using your game server's bandwidth. One Node.js file, no dependencies, no database.
 
-This server acts as a middleman between your CS2 game servers and your viewers. CS2 servers send match fragments (video data) to this relay via HTTP POST, and viewers connect to it via HTTP GET to stream the match in-game without eating up your game server's bandwidth or CPU.
+```
+CS2 server  --- uploads match data --->  CSTV+ relay  --- streams to --->  Viewers
+            (tv_broadcast)               (this repo)                       (playcast)
+```
 
-## Features
-- **Zero Dependencies:** Written in pure Node.js, no `npm install` needed.
-- **In-Memory Storage:** Extremely fast broadcasting, no database required. 
-- **Multi-Channel Support:** Host multiple simultaneous matches on the same port (e.g. `streamA`, `streamB`).
-- **Live Stats Dashboard:** Built-in web dashboard at `/stats` showing server uptime, live viewer counts per channel, and stream health.
-- **Hot-Reload Whitelist:** Only allow specific channels to be created to prevent bot spam, configurable on-the-fly via `channels.json`.
-- **Lowest Latency Possible:** Designed to serve chunks the instant they arrive from the CS2 server.
+- **Multiple matches at once:** each match gets its own channel on the same port
+- **Live dashboard:** viewers, peak, channel status and memory use at `/stats`
+- **Channel whitelist:** edit `channels.json` at any time, no restart needed
+- **Built to stay up:** limits on memory and upload size, and unexpected errors don't stop other matches
 
-## Installation & Usage
+## Quick Start
 
-1. **Install Node.js & Screen** on your server. If you are using Ubuntu/Debian, you can install them with:
-   ```bash
-   sudo apt update
-   sudo apt install nodejs screen -y
-   ```
-2. Clone or download this repository to your server.
-3. Edit `channels.json` to allow the channel names your servers will broadcast to:
-   ```json
-   {
-     "allowed": ["streamA", "streamB", "tournament1"]
-   }
-   ```
-4. **Run the server in the background:**
-   To keep the server running after you close your terminal, use a tool like `screen` or `pm2`.
-   
-   **Using `screen` (Recommended & built-in on most Linux servers):**
-   - **Start the server:** 
-     ```bash
-     screen -S cstv
-     node server.js
-     ```
-   - **Detach (leave it running in background):** Press `Ctrl + A`, then hit `D`.
-   - **Re-attach (view the console again):** 
-     ```bash
-     screen -r cstv
-     ```
-   - **Stop the server:** While attached, press `Ctrl + C`, then type `exit` to close the screen session.
+You need [Node.js](https://nodejs.org) 18 or newer and an open TCP port (8080 by default).
 
-   *(Alternatively, you can use `pm2 start server.js --name cstv` if you have PM2 installed).*
+**1. Start the relay**
 
-## Running for Events (Auto-Restart)
+```bash
+git clone https://github.com/rpkaul/cs2-playcast-cstv-plus.git
+cd cs2-playcast-cstv-plus
+node server.js
+```
 
-`screen` does not bring the relay back after a reboot or if the process is killed. For events, run it as a `systemd` service instead. Create `/etc/systemd/system/cstv.service` (adjust the user and paths):
+**2. Start broadcasting** by adding this to your CS2 server's `server.cfg`:
+
+```cfg
+tv_enable 1
+tv_broadcast_url "http://YOUR_RELAY_IP:8080/streamA"
+tv_broadcast 1
+```
+
+If the server is already running, restart the broadcast with `tv_broadcast 0; tv_broadcast 1`.
+
+**3. Watch** by entering this in the CS2 console:
+
+```
+playcast "http://YOUR_RELAY_IP:8080/streamA"
+```
+
+**4. Check that it works** at `http://YOUR_RELAY_IP:8080/stats`. The channel should show **LIVE**.
+
+> Viewers can join once a few fragments have arrived. The stream runs several fragments behind the game (roughly 20 seconds) to keep playback smooth.
+
+## Channels
+
+A channel is the last part of the URL, such as `streamA`. Only names listed in `channels.json` can be created:
+
+```json
+{
+  "allowed": ["streamA", "streamB", "tournament1"]
+}
+```
+
+Give each game server its own channel. Two servers on the same channel will overwrite each other.
+
+If an edit leaves the file invalid, the relay keeps using the last valid list. If the file is missing or invalid **at startup**, every channel name is allowed.
+
+## Running for Events
+
+Use `systemd` on Linux so the relay restarts after a crash or reboot. This example assumes the repo is in `/opt/cs2-playcast-cstv-plus` and a `cstv` user exists (`sudo useradd -r cstv`).
+
+Create `/etc/systemd/system/cstv.service`:
 
 ```ini
 [Unit]
@@ -64,7 +80,7 @@ RestartSec=1
 WantedBy=multi-user.target
 ```
 
-Then start it and view its logs with:
+Then start it and follow the logs:
 
 ```bash
 sudo systemctl daemon-reload
@@ -72,57 +88,61 @@ sudo systemctl enable --now cstv
 journalctl -u cstv -f
 ```
 
-### Settings
+For a quick session, `screen -S cstv node server.js` also works, but it won't restart by itself.
 
-All settings are optional environment variables (`Environment=NAME=value` in the service file):
+**Updating:** run `git pull`, then `sudo systemctl restart cstv`. Do this between matches: match data is kept in memory, so a restart interrupts live broadcasts.
+
+## Settings
+
+All settings are optional environment variables. In the service file, add them under `[Service]` as `Environment=PORT=9000`.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `PORT` | `8080` | Port to listen on |
-| `MAX_FRAGMENTS` | `7200` | Newest fragments kept per channel (about 6 hours). Lower it if the server is short on RAM |
+| `MAX_FRAGMENTS` | `7200` | Newest fragments kept per channel (about 6 hours). Lower it if you are short on RAM |
 | `CHANNEL_IDLE_MINUTES` | `60` | Free a channel's memory this long after its last upload |
 | `MAX_UPLOAD_MB` | `64` | Largest single upload accepted |
 
-Current memory use is shown on `/stats`.
+## Security
 
-### Tests
+**The relay has no upload password.** Anyone who can reach it and knows an allowed channel name can overwrite that stream. The `/stats` page is public too.
 
-Run `node --test` in the project folder (requires Node.js 20 or newer).
+On the public internet, put it behind a reverse proxy that only accepts uploads from your game servers, and block direct access to port 8080 in your firewall. Example for nginx:
 
-## CS2 Game Server Configuration
+```nginx
+server {
+    listen 80;
+    client_max_body_size 64m;
 
-In your CS2 server config (`server.cfg` or via RCON), add the following lines to start broadcasting. 
-
-Replace `YOUR_SERVER_IP` with the IP address of the server running this Node.js script, and `streamA` with an allowed channel name from your `channels.json`:
-
-```cfg
-tv_enable 1
-tv_broadcast_url "http://YOUR_SERVER_IP:8080/streamA"
-tv_broadcast 1
+    location / {
+        limit_except GET {
+            allow YOUR_GAME_SERVER_IP;
+            deny all;
+        }
+        proxy_pass http://127.0.0.1:8080;
+        proxy_set_header X-Forwarded-For $remote_addr;
+    }
+}
 ```
 
-*Note: You may need to restart the broadcast (`tv_broadcast 0; tv_broadcast 1`) if the server was already running.*
+With this setup, leave `:8080` out of the broadcast and playcast URLs.
 
-## Connecting as a Viewer
+## Troubleshooting
 
-Viewers can watch the game by opening their CS2 console and typing:
+| Problem | What to check |
+| --- | --- |
+| Channel isn't on `/stats` | Is `tv_broadcast_url` correct, and can the game server reach the relay's port? |
+| Log says `Rejected unauthorized channel` | Add the channel name to `channels.json` |
+| Channel shows **OFFLINE** | No data for 30 seconds. Restart the broadcast with `tv_broadcast 0; tv_broadcast 1` |
+| `playcast` doesn't connect | Wait for a few fragments to arrive, then check the channel name and firewall |
+| `address already in use` | Another program is using the port. Stop it or set `PORT` |
+| Viewer count looks low | Viewers are counted by IP address, so people sharing a connection count as one |
+| Memory use is high | Lower `MAX_FRAGMENTS` |
 
-```
-playcast "http://YOUR_SERVER_IP:8080/streamA"
-```
+## Large Audiences
 
-## Dashboard & Stats
+For thousands of viewers, put a CDN in front of the relay. It sends no cache headers of its own, so you need to set the caching rules on the CDN. Viewer counts will also be lower than the real number, because cached requests never reach the relay.
 
-You can monitor server health and viewer counts by visiting the stats dashboard in any web browser:
+## Credits
 
-```
-http://YOUR_SERVER_IP:8080/stats
-```
-
-The dashboard displays:
-- Overall server uptime & total requests
-- Live viewer count for each active channel
-- "LIVE / OFFLINE" status indicating if the game server is actively sending data
-
-## Notes on Production Use
-By default, this server stores fragments in RAM. If the server is restarted, current match fragments are lost. For massive scale events (thousands of viewers), you may want to place this server behind a CDN (like Cloudflare) or adapt the script to write fragments to a Redis cluster or cloud storage.
+Based on Valve's reference playcast web server, with added channels, statistics and stability fixes.
