@@ -108,13 +108,30 @@ If the address opens in a browser but not in CS2, check Security Events in the C
 
 **Why not Cloudflare Workers?** The free plan allows 100,000 requests a day. Ten matches upload about 24,000 an hour, and each viewer adds about 2,400 more.
 
-## Running for Events
+## Hosting on a VPS
 
-Use `systemd` on Linux so the relay restarts after a crash or reboot. This example assumes the repo is in `/opt/cs2-playcast-cstv-plus` and a `cstv` user exists (`sudo useradd -r cstv`).
+You need one small Linux VPS. Choose **Ubuntu 24.04** in a location close to your viewers, with 2 GB RAM for 1 match or 4 GB for 10.
 
-Create `/etc/systemd/system/cstv.service`:
+**1. Connect to the VPS** from your PC:
 
-```ini
+```bash
+ssh root@YOUR_VPS_IP
+```
+
+Run steps 2 to 4 on the VPS.
+
+**2. Install the relay**
+
+```bash
+apt update && apt install -y nodejs git ufw
+git clone https://github.com/rpkaul/cs2-playcast-cstv-plus.git /opt/cs2-playcast-cstv-plus
+useradd -r cstv
+```
+
+**3. Start it automatically**, including after a crash or reboot. Paste this as one block:
+
+```bash
+cat > /etc/systemd/system/cstv.service <<'EOT'
 [Unit]
 Description=CSTV+ Relay
 After=network.target
@@ -128,19 +145,37 @@ RestartSec=1
 
 [Install]
 WantedBy=multi-user.target
+EOT
+systemctl daemon-reload
+systemctl enable --now cstv
 ```
 
-Then start it and follow the logs:
+**4. Open the firewall**
 
 ```bash
-sudo systemctl daemon-reload
-sudo systemctl enable --now cstv
-journalctl -u cstv -f
+ufw allow OpenSSH
+ufw allow 8080/tcp
+ufw enable
 ```
 
-For a quick session, `screen -S cstv node server.js` also works, but it won't restart by itself.
+If your provider has its own firewall in its control panel, open TCP port 8080 there too.
 
-**Updating:** run `git pull`, then `sudo systemctl restart cstv`. Do this between matches: match data is kept in memory, so a restart interrupts live broadcasts.
+**5. Check it** at `http://YOUR_VPS_IP:8080/stats`. You should see the list of channels.
+
+**6. Broadcast and watch** as in the [Quick Start](#quick-start), using your VPS IP as `YOUR_RELAY_IP`.
+
+| Task | Command |
+| --- | --- |
+| See live logs | `journalctl -u cstv -f` |
+| Check status | `systemctl status cstv` |
+| Restart | `systemctl restart cstv` |
+| Update | `cd /opt/cs2-playcast-cstv-plus && git pull && systemctl restart cstv` |
+
+Update and restart only between matches. Match data is kept in memory, so a restart interrupts live broadcasts.
+
+**Bandwidth:** every viewer downloads the match from your VPS, so check its monthly traffic limit. As a rough, unmeasured estimate, plan for 1 Mbit/s per viewer, or about 45 GB an hour for 100 viewers.
+
+**Before a public event**, read [Security](#security). With only the steps above, anyone who knows your IP and a channel name can overwrite your stream.
 
 ## Settings
 
