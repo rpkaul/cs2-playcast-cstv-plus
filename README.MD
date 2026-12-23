@@ -44,7 +44,50 @@ This server acts as a middleman between your CS2 game servers and your viewers. 
 
    *(Alternatively, you can use `pm2 start server.js --name cstv` if you have PM2 installed).*
 
-   The server listens on port `8080` by default. Set the `PORT` environment variable to change it, e.g. `PORT=9000 node server.js`.
+## Running for Events (Auto-Restart)
+
+`screen` does not bring the relay back after a reboot or if the process is killed. For events, run it as a `systemd` service instead. Create `/etc/systemd/system/cstv.service` (adjust the user and paths):
+
+```ini
+[Unit]
+Description=CSTV+ Relay
+After=network.target
+
+[Service]
+User=cstv
+WorkingDirectory=/opt/cs2-playcast-cstv-plus
+ExecStart=/usr/bin/node server.js
+Restart=always
+RestartSec=1
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Then start it and view its logs with:
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now cstv
+journalctl -u cstv -f
+```
+
+### Settings
+
+All settings are optional environment variables (`Environment=NAME=value` in the service file):
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `PORT` | `8080` | Port to listen on |
+| `MAX_FRAGMENTS` | `7200` | Newest fragments kept per channel (about 6 hours). Lower it if the server is short on RAM |
+| `CHANNEL_IDLE_MINUTES` | `60` | Free a channel's memory this long after its last upload |
+| `MAX_UPLOAD_MB` | `64` | Largest single upload accepted |
+
+Current memory use is shown on `/stats`.
+
+### Tests
+
+Run `node --test` in the project folder (requires Node.js 20 or newer).
 
 ## CS2 Game Server Configuration
 

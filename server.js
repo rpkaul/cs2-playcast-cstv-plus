@@ -25,21 +25,43 @@ var fs = require('fs');
 var path = require('path');
 
 var CHANNELS_FILE = path.join(__dirname, 'channels.json');
+var lastGoodChannels = null;
 function getAllowedChannels() {
     try {
-        return JSON.parse(fs.readFileSync(CHANNELS_FILE, 'utf8')).allowed || [];
+        var allowed = JSON.parse(fs.readFileSync(CHANNELS_FILE, 'utf8')).allowed || [];
+        if (!Array.isArray(allowed)) throw new Error('"allowed" must be a list');
+        lastGoodChannels = allowed;
     } catch (e) {
-        console.log('Warning: Could not read channels.json, allowing all channels. Error: ' + e.message);
-        return null; // null = allow all (fallback)
+        // A half-saved or mistyped edit must not open the relay to everyone, so keep the last list that worked
+        console.log('Warning: Could not read channels.json, ' +
+            (lastGoodChannels ? 'keeping the previous list' : 'allowing all channels') + '. Error: ' + e.message);
     }
+    return lastGoodChannels; // null = allow all (never had a valid list)
+}
+getAllowedChannels(); // load at startup so there is a good list to fall back to
+
+function envNumber(name, fallback) {
+    var n = parseFloat(process.env[name]);
+    return n > 0 ? n : fallback;
 }
 
-var port = parseInt(process.env.PORT, 10) || 8080;
+var port = envNumber('PORT', 8080);
+
+// Limits that stop one bad client or a very long session from exhausting memory
+var MAX_UPLOAD_BYTES = envNumber('MAX_UPLOAD_MB', 64) * 1024 * 1024;       // per uploaded field
+var MAX_FRAGMENTS = Math.ceil(envNumber('MAX_FRAGMENTS', 7200));           // kept per channel, ~6 hours at 3s each
+var CHANNEL_IDLE_MS = envNumber('CHANNEL_IDLE_MINUTES', 60) * 60 * 1000;   // free a channel this long after its last upload
+var MAX_FRAGMENT_INDEX = 1000000;
+var MAX_TRACKED_VIEWERS = 100000;
+
+// Names the relay uses for its own bookkeeping, which uploads must not overwrite
+var RESERVED_NAMES = ['__proto__', 'constructor', 'timestamp', 'cdndelay', 'signup_fragment'];
 
 // In-memory storage of all match broadcast fragments, metadata, etc.
 // Can easily hold many matches in-memory on modern computers, especially with compression
 // (no prototype, so channel names like "__proto__" can't resolve to built-ins and bypass the whitelist)
 var match_broadcasts = Object.create(null);
+var channel_activity = Object.create(null); // { channel: time of last upload in ms }
 
 // Example of how to support token_redirect (for CDN, unified playcast URL for the whole event, etc.)
 var token_redirect_for_example = null;
@@ -59,8 +81,12 @@ var stats = {	// Various stats that developers might want to track in their prod
 var VIEWER_TIMEOUT_MS = 45000;     // a viewer is "live" if seen within this window
 var BROADCAST_TIMEOUT_MS = 30000;  // a channel is "LIVE" if it received data within this window
 
+var viewerEntries = 0; // number of keys in stats.liveViewers
+
 function recordViewer(request, channel) {
-    var ip = (request.headers['x-forwarded-for'] || request.socket.remoteAddress || 'unknown').split(',')[0].trim();
+    var ip = (request.headers['x-forwarded-for'] || request.socket.remoteAddress || 'unknown').split(',')[0].trim().slice(0, 64);
+    if (!stats.liveViewers[ip] && viewerEntries >= MAX_TRACKED_VIEWERS) return;
+    if (!stats.liveViewers[ip]) viewerEntries++;
     stats.liveViewers[ip] = { channel: channel, time: Date.now() };
 }
 
@@ -72,13 +98,30 @@ function refreshLiveViewers() {
         if (stats.liveViewers[ip].time > cutoff) liveCount++;
         else delete stats.liveViewers[ip];
     }
+    viewerEntries = liveCount;
     if (liveCount > stats.peakViewers) {
         stats.peakViewers = liveCount;
         stats.peakTime = new Date().toLocaleString('en-IN', { timeZone: 'Asia/Kolkata', hour12: true });
     }
     return liveCount;
 }
-setInterval(refreshLiveViewers, 5000).unref(); // keep the peak accurate even when nobody has /stats open
+
+// Frees the memory of channels whose broadcast ended long ago
+function removeIdleChannels() {
+    var cutoff = Date.now() - CHANNEL_IDLE_MS;
+    for (var channel in match_broadcasts) {
+        if (channel_activity[channel] < cutoff) {
+            console.log("Removing idle match_broadcast '" + channel + "'");
+            delete match_broadcasts[channel];
+            delete channel_activity[channel];
+        }
+    }
+}
+
+setInterval(function () {
+    refreshLiveViewers(); // keep the peak accurate even when nobody has /stats open
+    removeIdleChannels();
+}, 5000).unref();
 
 function escapeHtml(value) {
     return String(value).replace(/[&<>"']/g, function (c) { return '&#' + c.charCodeAt(0) + ';'; });
@@ -167,7 +210,6 @@ function respondMatchBroadcastSync(param, response, broadcasted_match, token_red
         }
 
         if (frag) {
-            console.log("Sync fragment " + fragment);
             // found the fragment that we want to send out
             response.writeHead(200, { "Content-Type": "application/json" });
             if (match_field_0.protocol == null)
@@ -205,6 +247,16 @@ function respondMatchBroadcastSync(param, response, broadcasted_match, token_red
 }
 
 function postField(request, param, response, broadcasted_match, fragment, field) {
+    if (RESERVED_NAMES.indexOf(field) !== -1) {
+        respondSimpleError(request.url, response, 405, "Reserved field name");
+        return;
+    }
+    if (parseInt(request.headers['content-length'], 10) > MAX_UPLOAD_BYTES) {
+        response.shouldKeepAlive = false; // the unread body makes this connection unusable
+        respondSimpleError(request.url, response, 413, "Upload too large");
+        return;
+    }
+
     // decide on what exactly the response code is - we have enough info now
     if (field == "start") {
         console.log("Start tick " + param.query.tick + " in fragment " + fragment);
@@ -251,39 +303,55 @@ function postField(request, param, response, broadcasted_match, fragment, field)
     var fragmentRec = broadcasted_match[fragment];
 
     for (var q in param.query) {
+        // blobs only ever come from the request body
+        if (RESERVED_NAMES.indexOf(q) !== -1 || q == 'start' || q == 'full' || q == 'delta') continue;
         var v = param.query[q], n = parseInt(v);
         fragmentRec[q] = (v == n ? n : v);
     }
 
-    var body = [];
-    request.on('data', function (data) { body.push(data); });
+    // Keep a rolling window so a very long broadcast can't fill the memory (fragment 0 also holds the start data)
+    if (field != "start" && fragment - MAX_FRAGMENTS > 0)
+        delete broadcasted_match[fragment - MAX_FRAGMENTS];
+
+    var body = [], receivedBytes = 0;
+    request.on('data', function (data) {
+        receivedBytes += data.length;
+        if (receivedBytes > MAX_UPLOAD_BYTES) { // chunked uploads don't announce their size
+            console.log("Dropping oversized upload to " + request.url);
+            body = [];
+            request.destroy();
+            return;
+        }
+        body.push(data);
+    });
     request.on('end', function () {
         var totalBuffer = Buffer.concat(body);
         if (field == "start")
             console.log("Received [" + fragment + "]." + field + ", " + totalBuffer.length + " bytes in " + body.length + " pieces");
-        response.end(); // we can end the response before gzipping the received data
-
         var originCdnDelay = request.headers['x-origin-delay'];
         if (originCdnDelay && parseInt(originCdnDelay) > 0) {	// CDN delay must match for both fragments, overwrite is ok
             fragmentRec.cdndelay = parseInt(originCdnDelay);
         }
 
+        // Publish the data uncompressed right away and swap in the compressed copy when it is ready.
+        // Otherwise a fragment posted straight after the start data is told to resend the start (205), which clears the match.
+        delete fragmentRec[field + "_ungzlen"];
+        fragmentRec[field] = totalBuffer;
+        fragmentRec.timestamp = Date.now(); // ready for ingestion by CDN (provided "originCdnDelay" is satisfied)
+        response.end();
+
         zlib.gzip(totalBuffer, function (error, compressedBlob) {
-            // [PATCH] SAFETY CHECK: If the match was cleared while we were receiving or zipping, ignore this.
-            if (broadcasted_match[fragment] !== fragmentRec) return;
+            // [PATCH] SAFETY CHECK: If this field was uploaded again while we were zipping, keep the newer data.
+            if (fragmentRec[field] !== totalBuffer) return;
 
             if (error) {
                 console.log("Cannot gzip " + totalBuffer.length + " bytes: " + error);
-                fragmentRec[field] = totalBuffer;
             }
             else {
                 //console.log(fragment + "/" + field + " " + totalBuffer.length + " bytes, compressed " + compressedBlob.length + " to " + ( 100 * compressedBlob.length / totalBuffer.length ).toFixed(1) + "%" );
                 fragmentRec[field + "_ungzlen"] = totalBuffer.length;
                 fragmentRec[field] = compressedBlob;
             }
-
-            // flag the fragment as received and ready for ingestion by CDN (provided "originCdnDelay" is satisfied)
-            fragmentRec.timestamp = Date.now();
         });
     });
 }
@@ -404,6 +472,7 @@ function processRequestUnprotected(request, response) {
         html += '<h2>📊 Server Stats</h2>';
         html += '<table><tr><th>Metric</th><th>Value</th></tr>';
         html += '<tr><td>Uptime</td><td>' + uptimeStr + '</td></tr>';
+        html += '<tr><td>Memory Used</td><td>' + Math.round(process.memoryUsage().rss / 1048576) + ' MB</td></tr>';
         html += '<tr><td>Total Requests</td><td>' + stats.requests + '</td></tr>';
         html += '<tr><td>Total Syncs</td><td>' + stats.sync + '</td></tr>';
         html += '<tr><td>New Matches Started</td><td>' + stats.new_match_broadcasts + '</td></tr>';
@@ -504,6 +573,8 @@ function processRequestUnprotected(request, response) {
         }
     }
 
+    if (isPost) channel_activity[prime] = Date.now();
+
     var requestFragmentOrKey = path.shift();
     if (requestFragmentOrKey == null || requestFragmentOrKey == '') {
         if (isPost) {
@@ -520,15 +591,14 @@ function processRequestUnprotected(request, response) {
     // CS2 sends /streamA/s1t12345/0/start
     // We want to skip 's1t12345' and use 'streamA' as the match key.
     if (requestFragmentOrKey.match(/^s\d+t\d+$/)) {
-        console.log("Skipping session token: " + requestFragmentOrKey);
-        requestFragmentOrKey = path.shift();
+        requestFragmentOrKey = path.shift() || '';
     }
 
     stats.requests++;
 
     var fragment = parseInt(requestFragmentOrKey);
 
-    if (fragment != requestFragmentOrKey) {
+    if (!/^\d+$/.test(requestFragmentOrKey) || fragment > MAX_FRAGMENT_INDEX) {
         if (requestFragmentOrKey == "sync") {
             //setTimeout(() => {
             respondMatchBroadcastSync(param, response, broadcasted_match);
@@ -591,7 +661,22 @@ function processRequest(request, response) {
     }
 }
 
+// Every match lives in this process's memory, so exiting would cut off all channels because of one bad request.
+// Log unexpected errors and keep serving instead.
+process.on('uncaughtException', function (err) {
+    console.log((new Date).toUTCString() + " Unexpected error, still running: " + (err && err.stack || err));
+});
+process.on('unhandledRejection', function (err) {
+    console.log((new Date).toUTCString() + " Unexpected rejection, still running: " + (err && err.stack || err));
+});
+// A closed terminal or log pipe must not take the relay down
+process.stdout.on('error', function () { });
+process.stderr.on('error', function () { });
+
 var newServer = http.createServer(processRequest);
+newServer.requestTimeout = 60000;     // give up on uploads that stall
+newServer.keepAliveTimeout = 30000;   // fragments arrive every ~3s, so let clients reuse their connection
+newServer.setTimeout(120000);         // drop connections that went silent
 newServer.on('error', function (err) {
     console.log((new Date()).toUTCString() + " Server error on port " + port + ": " + err.message);
     if (!newServer.listening) process.exit(1);
